@@ -116,7 +116,7 @@ pub struct Measurement {
     pub errors: BTreeMap<String, u64>,
 }
 
-/// An event of one request of the measured phase, reported live by [`Criterion::measure`].
+/// An event of one request of the measured phase, reported live by [`Benchmark::measure`].
 ///
 /// Every request is reported as [`SampleOutcome::Sent`], and later, with the same offset, as
 /// either [`SampleOutcome::Response`] or [`SampleOutcome::Error`]; or only as
@@ -201,16 +201,16 @@ impl From<String> for BenchmarkId {
     }
 }
 
-pub struct Criterion {
+pub struct Benchmark {
     config: Config,
     filter: Option<String>,
     output_directory: PathBuf,
     runtime: tokio::runtime::Runtime,
 }
 
-impl Default for Criterion {
+impl Default for Benchmark {
     fn default() -> Self {
-        Criterion {
+        Benchmark {
             config: Config {
                 target: String::new(),
                 protocol: Protocol::Http1,
@@ -247,7 +247,7 @@ fn runtime(threads: usize) -> tokio::runtime::Runtime {
         .expect("gumo: cannot build the tokio runtime")
 }
 
-impl Criterion {
+impl Benchmark {
     /// Number of threads that generate load. `1` runs everything on the calling thread; the
     /// default, `0`, uses one thread per core.
     pub fn threads(mut self, threads: usize) -> Self {
@@ -298,7 +298,7 @@ impl Criterion {
     pub fn benchmark_group(&mut self, name: impl Into<String>) -> BenchmarkGroup<'_> {
         BenchmarkGroup {
             config: self.config.clone(),
-            criterion: self,
+            benchmark: self,
             name: name.into(),
         }
     }
@@ -384,7 +384,7 @@ impl Criterion {
 }
 
 pub struct BenchmarkGroup<'a> {
-    criterion: &'a Criterion,
+    benchmark: &'a Benchmark,
     name: String,
     config: Config,
 }
@@ -435,7 +435,7 @@ impl BenchmarkGroup<'_> {
             parameter,
         } = id.into();
         let ids = [Some(self.name.clone()), function, parameter];
-        self.criterion
+        self.benchmark
             .run(&self.config, ids.into_iter().flatten().collect(), f);
         self
     }
@@ -614,20 +614,20 @@ fn cargo_target_directory() -> PathBuf {
 }
 
 #[macro_export]
-macro_rules! criterion_group {
+macro_rules! gumo_group {
     (name = $name:ident; config = $config:expr; targets = $($target:path),+ $(,)?) => {
         pub fn $name() {
-            let mut criterion: $crate::Criterion = $config.configure_from_args();
-            $( $target(&mut criterion); )+
+            let mut benchmark: $crate::Benchmark = $config.configure_from_args();
+            $( $target(&mut benchmark); )+
         }
     };
     ($name:ident, $($target:path),+ $(,)?) => {
-        $crate::criterion_group!(name = $name; config = $crate::Criterion::default(); targets = $($target),+);
+        $crate::gumo_group!(name = $name; config = $crate::Benchmark::default(); targets = $($target),+);
     };
 }
 
 #[macro_export]
-macro_rules! criterion_main {
+macro_rules! gumo_main {
     ($($group:path),+ $(,)?) => {
         fn main() {
             $( $group(); )+

@@ -4,7 +4,7 @@ use std::thread;
 use std::time::Duration;
 
 use gumo::http::Request;
-use gumo::{Criterion, Load, Measurement, Stage};
+use gumo::{Benchmark, Load, Measurement, Stage};
 
 fn serve(stream: TcpStream) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -45,7 +45,7 @@ fn bench_writes_summary() {
         }
     });
 
-    let mut c = Criterion::default()
+    let mut b = Benchmark::default()
         .target(format!("http://{address}"))
         .connections(4)
         .warm_up_time(Duration::from_millis(200))
@@ -60,7 +60,7 @@ fn bench_writes_summary() {
             .unwrap()
     };
     for _ in 0..2 {
-        c.bench_function("self-check-constant", |b| b.iter(request));
+        b.bench_function("self-check-constant", |b| b.iter(request));
     }
     let constant = summary("self-check-constant");
     let metrics = &constant.metrics;
@@ -83,7 +83,7 @@ fn bench_writes_summary() {
     );
     assert!(std::path::Path::new(&change).exists());
 
-    let mut group = c.benchmark_group("self-check-ramp");
+    let mut group = b.benchmark_group("self-check-ramp");
     group
         .warm_up_time(Duration::ZERO)
         .load(Load::RampingArrivalRate {

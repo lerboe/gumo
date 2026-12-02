@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use gumo::http::{Request, Response, Version};
-use gumo::{Criterion, Load, Measurement, Protocol};
+use gumo::{Benchmark, Load, Measurement, Protocol};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
@@ -67,8 +67,8 @@ fn summary(id: &str) -> Measurement {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
-fn criterion(address: SocketAddr) -> Criterion {
-    Criterion::default()
+fn benchmark(address: SocketAddr) -> Benchmark {
+    Benchmark::default()
         .target(format!("http://{address}"))
         .warm_up_time(Duration::ZERO)
         .load(Load::ConstantVus {
@@ -80,7 +80,7 @@ fn criterion(address: SocketAddr) -> Criterion {
 fn routine_runs_per_request() {
     let (address, seen) = server();
     let mut calls = 0;
-    criterion(address)
+    benchmark(address)
         .connections(2)
         .bench_function("engine-routine", |b| {
             b.iter(|| {
@@ -100,7 +100,7 @@ fn routine_runs_per_request() {
 #[test]
 fn http2_multiplexes_streams() {
     let (address, seen) = server();
-    criterion(address)
+    benchmark(address)
         .protocol(Protocol::Http2)
         .connections(2)
         .streams(4)
@@ -121,7 +121,7 @@ fn http2_multiplexes_streams() {
 #[test]
 fn busy_virtual_users_drop_arrivals() {
     let (address, _) = server();
-    criterion(address)
+    benchmark(address)
         .connections(1)
         .load(Load::ConstantArrivalRate {
             rate: 100.0,
@@ -140,7 +140,7 @@ fn busy_virtual_users_drop_arrivals() {
 #[test]
 fn shared_iterations_send_exactly_that_many_on_one_thread() {
     let (address, seen) = server();
-    let measurement = criterion(address)
+    let measurement = benchmark(address)
         .threads(1)
         .connections(4)
         .load(Load::SharedIterations { iterations: 1_000 })

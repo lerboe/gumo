@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use gumo::http::Request;
-use gumo::{BenchmarkId, Criterion, Load, Protocol, Stage, criterion_group, criterion_main};
+use gumo::{Benchmark, BenchmarkId, Load, Protocol, Stage, gumo_group, gumo_main};
 
 /// Starts the echo server on a free port in a background runtime.
 fn start_server() -> SocketAddr {
@@ -24,8 +24,8 @@ fn start_server() -> SocketAddr {
 }
 
 /// Closed model: every connection sends its next request as soon as the last one is done.
-fn echo_body_size(c: &mut Criterion) {
-    let mut group = c.benchmark_group("echo");
+fn echo_body_size(b: &mut Benchmark) {
+    let mut group = b.benchmark_group("echo");
     for size in [0, 1024, 64 * 1024] {
         let body = vec![b'x'; size];
         group.bench_with_input(BenchmarkId::new("post", size), &body, |b, body| {
@@ -41,8 +41,8 @@ fn echo_body_size(c: &mut Criterion) {
 }
 
 /// The same load over HTTP/1.1 and over HTTP/2, with 8 streams per connection.
-fn protocols(c: &mut Criterion) {
-    let mut group = c.benchmark_group("protocol");
+fn protocols(b: &mut Benchmark) {
+    let mut group = b.benchmark_group("protocol");
     group.connections(8).streams(8);
     for (name, protocol) in [("http1", Protocol::Http1), ("http2", Protocol::Http2)] {
         group.protocol(protocol).bench_function(name, |b| {
@@ -53,8 +53,8 @@ fn protocols(c: &mut Criterion) {
 }
 
 /// Open model: a fixed arrival rate, and a ramp up and back down. A fresh request per call.
-fn arrival_rate(c: &mut Criterion) {
-    let mut group = c.benchmark_group("arrival_rate");
+fn arrival_rate(b: &mut Benchmark) {
+    let mut group = b.benchmark_group("arrival_rate");
     let mut n = 0u64;
     group.load(Load::ConstantArrivalRate {
         rate: 2_000.0,
@@ -85,8 +85,8 @@ fn arrival_rate(c: &mut Criterion) {
     group.finish();
 }
 
-fn config() -> Criterion {
-    Criterion::default()
+fn config() -> Benchmark {
+    Benchmark::default()
         .target(format!("http://{}", start_server()))
         .connections(16)
         .warm_up_time(Duration::from_secs(1))
@@ -95,9 +95,9 @@ fn config() -> Criterion {
         })
 }
 
-criterion_group! {
+gumo_group! {
     name = benches;
     config = config();
     targets = echo_body_size, protocols, arrival_rate
 }
-criterion_main!(benches);
+gumo_main!(benches);

@@ -11,7 +11,7 @@ use std::time::Duration;
 use clap::Parser;
 use gumo::http::uri::Scheme;
 use gumo::http::{Request, Uri};
-use gumo::{Criterion, Load, Measurement, Protocol, Sample, SampleOutcome, Stage};
+use gumo::{Benchmark, Load, Measurement, Protocol, Sample, SampleOutcome, Stage};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Style, Stylize};
@@ -70,7 +70,7 @@ fn main() -> ExitCode {
         .expect("a path of a valid URI is a valid URI");
 
     let duration = Duration::from_secs_f64(args.duration);
-    let criterion = Criterion::default()
+    let benchmark = Benchmark::default()
         .target(format!("{scheme}://{authority}"))
         .protocol(if args.http2 {
             Protocol::Http2
@@ -93,7 +93,7 @@ fn main() -> ExitCode {
     let load = thread::Builder::new()
         .name(LOAD_THREAD.to_string())
         .spawn(move || {
-            criterion.measure(
+            benchmark.measure(
                 || Request::get(path.clone()).body("").unwrap(),
                 Some(samples),
             )
