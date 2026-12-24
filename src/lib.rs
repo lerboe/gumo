@@ -7,29 +7,18 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use args::Args;
-use bytes::Bytes;
-use http::Request;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use http;
-
 mod args;
-mod client;
 mod engine;
 #[cfg(feature = "plot")]
 mod plot;
 mod trend;
-#[cfg(target_os = "linux")]
-mod uring;
+mod user;
 
 pub use trend::Trend;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub enum Protocol {
-    Http1,
-    Http2,
-}
+pub use user::User;
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Stage {
@@ -76,22 +65,10 @@ impl Load {
 
 #[derive(Clone, Debug, Serialize)]
 struct Config {
-    target: String,
-    protocol: Protocol,
-    connections: usize,
-    streams: usize,
+    /// Number of virtual users, which bounds the number of concurrent requests.
+    vus: usize,
     warm_up_time: Duration,
-    timeout: Duration,
     load: Load,
-}
-
-impl Config {
-    fn vus_max(&self) -> usize {
-        match self.protocol {
-            Protocol::Http1 => self.connections,
-            Protocol::Http2 => self.connections * self.streams,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -110,10 +87,12 @@ pub struct Rate {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Metrics {
-    pub http_req_duration: Trend,
-    pub http_reqs: Counter,
-    pub data_received: Counter,
-    pub http_req_failed: Rate,
+    /// How long requests that succeeded took.
+    pub iteration_duration: Trend,
+    /// Requests that were sent, whether they succeeded or not.
+    pub iterations: Counter,
+    /// Share of requests that failed; `passes` counts those that did.
+    pub iterations_failed: Rate,
     /// Scheduled requests that were not sent because every virtual user was busy.
     pub dropped_iterations: Counter,
     pub vus_max: usize,
@@ -122,7 +101,6 @@ pub struct Metrics {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Measurement {
     pub metrics: Metrics,
-    pub status_codes: BTreeMap<u16, u64>,
     pub errors: BTreeMap<String, u64>,
 }
 
@@ -144,7 +122,6 @@ pub enum SampleOutcome {
     /// The request was sent; its response or error follows.
     Sent,
     Response {
-        status: u16,
         duration: Duration,
     },
     Error(String),
@@ -156,36 +133,63 @@ pub struct Bencher<'a> {
     config: &'a Config,
     runtime: &'a tokio::runtime::Runtime,
     record: Option<engine::Record>,
-    /// The plot to draw during the benchmark, and its title.
+    observer: Option<mpsc::Sender<Sample>>,
+    /// The plot to draw during the benchmark, instead of notifying the observer.
     #[cfg(feature = "plot")]
-    plot: Option<(String, plot::Curve)>,
+    plot: Option<PlotOptions>,
+}
+
+#[cfg(feature = "plot")]
+struct PlotOptions {
+    title: String,
+    curve: plot::Curve,
+    screen: plot::Screen,
 }
 
 impl Bencher<'_> {
-    /// Runs the benchmark, calling `routine` once for every request that is sent.
+    /// Runs the benchmark, calling `routine` once for every request. The future it returns sends
+    /// the request and waits for the response, on a tokio runtime; how long it takes is measured.
     ///
-    /// Request URIs are paths (`/users?id=1`), relative to the target address.
-    pub fn iter<B: Into<Bytes>, F: FnMut() -> Request<B>>(&mut self, mut routine: F) {
-        let routine = || routine().map(Into::into);
-        #[cfg(feature = "plot")]
-        if let Some((title, curve)) = self.plot.take() {
-            let (plot, samples) = plot::Plot::start(title, curve, plot::Screen::Inline);
-            let record = self
-                .runtime
-                .block_on(engine::run(self.config, routine, Some(samples)));
-            plot.finish();
-            self.record = Some(record);
-            return;
-        }
-        self.record = Some(
-            self.runtime
-                .block_on(engine::run(self.config, routine, None)),
-        );
+    /// gumo waits for every future to finish, so there should be a limit to how long one can take.
+    pub fn iter<T, E, R>(&mut self, routine: impl FnMut() -> R)
+    where
+        T: 'static,
+        E: Display + Send + 'static,
+        R: Future<Output = Result<T, E>> + Send + 'static,
+    {
+        self.iter_with_users(|_| user::Stateless::new(), routine);
     }
 
-    fn into_record(self, full_id: &str) -> engine::Record {
-        self.record
-            .unwrap_or_else(|| panic!("gumo: {full_id} did not call Bencher::iter"))
+    /// Like [`Bencher::iter`], but requests are sent by virtual users with a state of their own,
+    /// e.g. a connection each. `users` creates them, given their index, and `routine` is called
+    /// once for every request. Both are called on a tokio runtime.
+    pub fn iter_with_users<U: User>(
+        &mut self,
+        users: impl FnMut(usize) -> U,
+        routine: impl FnMut() -> U::Request,
+    ) {
+        #[cfg(feature = "plot")]
+        if let Some(PlotOptions {
+            title,
+            curve,
+            screen,
+        }) = self.plot.take()
+        {
+            let (plot, samples) = plot::Plot::start(title, curve, screen);
+            let run = engine::run(self.config, users, routine, Some(samples));
+            self.record = Some(self.runtime.block_on(run));
+            plot.finish();
+            return;
+        }
+        let run = engine::run(self.config, users, routine, self.observer.take());
+        self.record = Some(self.runtime.block_on(run));
+    }
+
+    fn into_measurement(self) -> Measurement {
+        let record = self
+            .record
+            .expect("gumo: the benchmark did not call Bencher::iter");
+        measure(record, self.config.vus)
     }
 }
 
@@ -240,12 +244,8 @@ impl Default for Benchmark {
     fn default() -> Self {
         Benchmark {
             config: Config {
-                target: String::new(),
-                protocol: Protocol::Http1,
-                connections: 50,
-                streams: 1,
+                vus: 50,
                 warm_up_time: Duration::from_secs(3),
-                timeout: Duration::from_secs(60),
                 load: Load::ConstantVus {
                     duration: Duration::from_secs(10),
                 },
@@ -291,33 +291,14 @@ impl Benchmark {
         self
     }
 
-    pub fn target(mut self, target: impl Into<String>) -> Self {
-        self.config.target = target.into();
-        self
-    }
-
-    pub fn protocol(mut self, protocol: Protocol) -> Self {
-        self.config.protocol = protocol;
-        self
-    }
-
-    pub fn connections(mut self, connections: usize) -> Self {
-        self.config.connections = connections;
-        self
-    }
-
-    pub fn streams(mut self, streams: usize) -> Self {
-        self.config.streams = streams;
+    /// Number of virtual users, which bounds the number of concurrent requests; 50 by default.
+    pub fn vus(mut self, vus: usize) -> Self {
+        self.config.vus = vus;
         self
     }
 
     pub fn warm_up_time(mut self, warm_up_time: Duration) -> Self {
         self.config.warm_up_time = warm_up_time;
-        self
-    }
-
-    pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.config.timeout = timeout;
         self
     }
 
@@ -340,20 +321,29 @@ impl Benchmark {
         self
     }
 
-    /// Runs a single load test against the target, outside of any benchmark: nothing is written
-    /// to disk or printed. Every request of the measured phase is sent to `observer` as it
-    /// completes, which allows following the test live.
-    pub fn measure<B: Into<Bytes>, F: FnMut() -> Request<B>>(
+    fn bencher<'a>(&'a self, config: &'a Config) -> Bencher<'a> {
+        Bencher {
+            config,
+            runtime: &self.runtime,
+            record: None,
+            observer: None,
+            #[cfg(feature = "plot")]
+            plot: None,
+        }
+    }
+
+    /// Runs `f` outside of any benchmark: nothing is written to disk or printed. Every request of
+    /// the measured phase is sent to `observer` as it completes, which allows following the load
+    /// test live.
+    pub fn measure(
         &self,
-        mut routine: F,
+        f: impl FnOnce(&mut Bencher),
         observer: Option<mpsc::Sender<Sample>>,
     ) -> Measurement {
-        assert!(!self.config.target.is_empty(), "gumo: no target address");
-        let routine = || routine().map(Into::into);
-        let record = self
-            .runtime
-            .block_on(engine::run(&self.config, routine, observer));
-        measure(record, self.config.vus_max())
+        let mut bencher = self.bencher(&self.config);
+        bencher.observer = observer;
+        f(&mut bencher);
+        bencher.into_measurement()
     }
 
     /// Like [`Benchmark::measure`], but plots latency against the request rate on the whole
@@ -362,42 +352,33 @@ impl Benchmark {
     /// Nothing is plotted if the load does not vary the request rate, or if the standard output
     /// is not a terminal.
     #[cfg(feature = "plot")]
-    pub fn measure_with_plot<B: Into<Bytes>, F: FnMut() -> Request<B>>(
+    pub fn measure_with_plot(
         &self,
         title: impl Into<String>,
-        routine: F,
+        f: impl FnOnce(&mut Bencher),
     ) -> Measurement {
-        let curve = plot::Curve::new(&self.config.load, None);
-        let Some(curve) = curve.filter(|_| plot::Plot::is_supported()) else {
-            return self.measure(routine, None);
-        };
-        let (plot, samples) = plot::Plot::start(title.into(), curve, plot::Screen::Full);
-        let measurement = self.measure(routine, Some(samples));
-        plot.finish();
-        measurement
+        let mut bencher = self.bencher(&self.config);
+        bencher.plot = plot::Curve::new(&self.config.load, None)
+            .filter(|_| plot::Plot::is_supported())
+            .map(|curve| PlotOptions {
+                title: title.into(),
+                curve,
+                screen: plot::Screen::Full,
+            });
+        f(&mut bencher);
+        bencher.into_measurement()
     }
 
     /// Sends a single request to check that the benchmark works.
     fn test<F: FnMut(&mut Bencher)>(&self, full_id: &str, mut config: Config, mut f: F) {
-        config.connections = 1;
-        config.streams = 1;
+        config.vus = 1;
         config.warm_up_time = Duration::ZERO;
         config.load = Load::SharedIterations { iterations: 1 };
-        let mut bencher = Bencher {
-            config: &config,
-            runtime: &self.runtime,
-            record: None,
-            #[cfg(feature = "plot")]
-            plot: None,
-        };
+        let mut bencher = self.bencher(&config);
         f(&mut bencher);
-        let measurement = measure(bencher.into_record(full_id), config.vus_max());
-        assert!(
-            measurement.metrics.http_req_failed.passes == 0,
-            "gumo: {full_id} failed: status codes {:?}, errors {:?}",
-            measurement.status_codes,
-            measurement.errors
-        );
+        if let Some(error) = bencher.into_measurement().errors.keys().next() {
+            panic!("gumo: {full_id} failed: {error}");
+        }
         println!("{full_id}: ok");
     }
 
@@ -410,11 +391,6 @@ impl Benchmark {
             println!("{full_id}: benchmark");
             return;
         }
-        assert!(
-            !config.target.is_empty(),
-            "gumo: {full_id} has no target address"
-        );
-
         let mut config = config.clone();
         self.args.configure(&mut config);
         if self.args.test {
@@ -454,23 +430,26 @@ impl Benchmark {
         let benchmark = serde_json::json!({ "full_id": full_id, "config": config });
         write_json(&new.join("benchmark.json"), &benchmark);
 
-        let mut bencher = Bencher {
-            config: &config,
-            runtime: &self.runtime,
-            record: None,
-            #[cfg(feature = "plot")]
-            plot: self
-                .curve(&full_id, &config.load, &base)
-                .map(|curve| (full_id.clone(), curve)),
-        };
+        let mut bencher = self.bencher(&config);
+        #[cfg(feature = "plot")]
+        {
+            let curve = self.curve(&full_id, &config.load, &base);
+            bencher.plot = curve.map(|curve| PlotOptions {
+                title: full_id.clone(),
+                curve,
+                screen: plot::Screen::Inline,
+            });
+        }
         f(&mut bencher);
-        let measurement = measure(bencher.into_record(&full_id), config.vus_max());
+        let measurement = bencher.into_measurement();
         let summary =
             serde_json::to_value(&measurement).expect("gumo: cannot serialize the summary");
         write_json(&new.join("summary.json"), &summary);
 
         let change = read_json(&reference.join("summary.json"))
-            .and_then(|reference| relative_change(&summary, &reference));
+            .and_then(|reference| relative_change(&summary, &reference))
+            // Results of older versions have different metrics.
+            .filter(|change| change["metrics"]["iterations"].is_object());
         if save_baseline.is_some() {
             fs::create_dir_all(&reference).expect("gumo: cannot create the baseline directory");
             write_json(&reference.join("benchmark.json"), &benchmark);
@@ -513,8 +492,8 @@ fn last_duration(dir: &Path, load: &Load) -> Option<Duration> {
         return None;
     }
     let summary = read_json(&dir.join("summary.json"))?;
-    let requests = &summary["metrics"]["http_reqs"];
-    Duration::try_from_secs_f64(requests["count"].as_f64()? / requests["rate"].as_f64()?).ok()
+    let iterations = &summary["metrics"]["iterations"];
+    Duration::try_from_secs_f64(iterations["count"].as_f64()? / iterations["rate"].as_f64()?).ok()
 }
 
 pub struct BenchmarkGroup<'a> {
@@ -524,33 +503,13 @@ pub struct BenchmarkGroup<'a> {
 }
 
 impl BenchmarkGroup<'_> {
-    pub fn target(&mut self, target: impl Into<String>) -> &mut Self {
-        self.config.target = target.into();
-        self
-    }
-
-    pub fn protocol(&mut self, protocol: Protocol) -> &mut Self {
-        self.config.protocol = protocol;
-        self
-    }
-
-    pub fn connections(&mut self, connections: usize) -> &mut Self {
-        self.config.connections = connections;
-        self
-    }
-
-    pub fn streams(&mut self, streams: usize) -> &mut Self {
-        self.config.streams = streams;
+    pub fn vus(&mut self, vus: usize) -> &mut Self {
+        self.config.vus = vus;
         self
     }
 
     pub fn warm_up_time(&mut self, warm_up_time: Duration) -> &mut Self {
         self.config.warm_up_time = warm_up_time;
-        self
-    }
-
-    pub fn timeout(&mut self, timeout: Duration) -> &mut Self {
-        self.config.timeout = timeout;
         self
     }
 
@@ -589,9 +548,7 @@ impl BenchmarkGroup<'_> {
 fn measure(record: engine::Record, vus_max: usize) -> Measurement {
     let engine::Record {
         durations,
-        status_codes,
         errors,
-        data_received,
         dropped,
         elapsed,
     } = record;
@@ -605,20 +562,13 @@ fn measure(record: engine::Record, vus_max: usize) -> Measurement {
         },
     };
 
-    let errored: u64 = errors.values().sum();
-    let count = durations.count() + errored;
-    let failed = errored
-        + status_codes
-            .iter()
-            .filter(|&(&status, _)| status >= 400)
-            .map(|(_, &n)| n)
-            .sum::<u64>();
+    let failed: u64 = errors.values().sum();
+    let count = durations.count() + failed;
     Measurement {
         metrics: Metrics {
-            http_req_duration: durations,
-            http_reqs: counter(count),
-            data_received: counter(data_received),
-            http_req_failed: Rate {
+            iteration_duration: durations,
+            iterations: counter(count),
+            iterations_failed: Rate {
                 passes: failed,
                 fails: count - failed,
                 value: if count > 0 {
@@ -630,7 +580,6 @@ fn measure(record: engine::Record, vus_max: usize) -> Measurement {
             dropped_iterations: counter(dropped),
             vus_max,
         },
-        status_codes,
         errors,
     }
 }
@@ -651,9 +600,9 @@ fn relative_change(new: &Value, base: &Value) -> Option<Value> {
 
 fn print_measurement(full_id: &str, measurement: &Measurement, change: Option<&Value>) {
     let Metrics {
-        http_req_duration: duration,
-        http_reqs: Counter { count, rate },
-        http_req_failed,
+        iteration_duration: duration,
+        iterations: Counter { count, rate },
+        iterations_failed,
         dropped_iterations,
         ..
     } = &measurement.metrics;
@@ -667,9 +616,9 @@ fn print_measurement(full_id: &str, measurement: &Measurement, change: Option<&V
         duration.max()
     );
     println!(
-        "{:24}http_reqs: {count} ({rate:.1}/s), failed: {:.2}%",
+        "{:24}iterations: {count} ({rate:.1}/s), failed: {:.2}%",
         "",
-        http_req_failed.value * 100.0
+        iterations_failed.value * 100.0
     );
     if dropped_iterations.count > 0 {
         println!(
@@ -687,9 +636,9 @@ fn print_measurement(full_id: &str, measurement: &Measurement, change: Option<&V
         println!(
             "{:24}change: [med {:+.2}%, p95 {:+.2}%, rate {:+.2}%]",
             "",
-            percent("http_req_duration", "med"),
-            percent("http_req_duration", "p(95)"),
-            percent("http_reqs", "rate"),
+            percent("iteration_duration", "med"),
+            percent("iteration_duration", "p(95)"),
+            percent("iterations", "rate"),
         );
     }
 }
@@ -755,37 +704,11 @@ macro_rules! gumo_main {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
-    use std::thread;
-
-    /// Answers every request with `status`.
-    fn server(status: &'static str) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                thread::spawn(move || {
-                    let reader = BufReader::new(stream.try_clone().unwrap());
-                    for line in reader.lines().map_while(Result::ok) {
-                        if line.is_empty() {
-                            let response =
-                                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
-                            let _ = stream.write_all(response.as_bytes());
-                        }
-                    }
-                });
-            }
-        });
-        format!("http://{address}")
-    }
 
     /// Runs a benchmark named `id` in `directory`, returning how many requests it created.
-    fn run(directory: &Path, status: &'static str, args: &[&str]) -> usize {
+    fn run(directory: &Path, result: Result<(), &'static str>, args: &[&str]) -> usize {
         let mut benchmark = Benchmark::default()
-            .target(server(status))
-            .connections(1)
+            .vus(1)
             .warm_up_time(Duration::ZERO)
             .load(Load::SharedIterations { iterations: 5 });
         benchmark.output_directory = directory.to_path_buf();
@@ -794,7 +717,7 @@ mod tests {
         benchmark.bench_function("id", |b| {
             b.iter(|| {
                 requests += 1;
-                Request::get("/").body("").unwrap()
+                async move { result }
             })
         });
         requests
@@ -818,38 +741,38 @@ mod tests {
     #[test]
     fn list_filter_and_test_save_nothing() {
         let directory = TemporaryDirectory::new("list");
-        assert_eq!(run(&directory.0, "200 OK", &["--list"]), 0);
-        assert_eq!(run(&directory.0, "200 OK", &["other"]), 0);
-        assert_eq!(run(&directory.0, "200 OK", &["--test"]), 1);
+        assert_eq!(run(&directory.0, Ok(()), &["--list"]), 0);
+        assert_eq!(run(&directory.0, Ok(()), &["other"]), 0);
+        assert_eq!(run(&directory.0, Ok(()), &["--test"]), 1);
         assert!(!directory.0.exists());
     }
 
     #[test]
-    #[should_panic(expected = "id failed")]
-    fn test_fails_on_error_status() {
+    #[should_panic(expected = "id failed: no answer")]
+    fn test_fails_on_errors() {
         let directory = TemporaryDirectory::new("test");
-        run(&directory.0, "500 Internal Server Error", &["--test"]);
+        run(&directory.0, Err("no answer"), &["--test"]);
     }
 
     #[test]
     fn baselines() {
         let directory = TemporaryDirectory::new("baselines");
         let read = |path: &str| fs::read(directory.0.join("id").join(path)).unwrap();
-        assert_eq!(run(&directory.0, "200 OK", &["--save-baseline", "main"]), 5);
+        assert_eq!(run(&directory.0, Ok(()), &["--save-baseline", "main"]), 5);
         let saved = read("main/summary.json");
         assert_eq!(saved, read("new/summary.json"));
 
-        run(&directory.0, "200 OK", &[]);
-        run(&directory.0, "200 OK", &["--baseline", "main"]);
+        run(&directory.0, Ok(()), &[]);
+        run(&directory.0, Ok(()), &["--baseline", "main"]);
         assert_eq!(saved, read("main/summary.json"));
         let rate = |path: &str| {
             let summary: Value = serde_json::from_slice(&read(path)).unwrap();
-            summary["metrics"]["http_reqs"]["rate"].as_f64().unwrap()
+            summary["metrics"]["iterations"]["rate"].as_f64().unwrap()
         };
         let expected = rate("new/summary.json") / rate("main/summary.json") - 1.0;
         assert!((rate("change/summary.json") - expected).abs() < 1e-9);
 
-        run(&directory.0, "200 OK", &["--baseline-lenient", "missing"]);
+        run(&directory.0, Ok(()), &["--baseline-lenient", "missing"]);
         assert!(!directory.0.join("id/change").exists());
     }
 
@@ -857,14 +780,14 @@ mod tests {
     #[should_panic(expected = "no baseline named missing")]
     fn missing_baseline() {
         let directory = TemporaryDirectory::new("missing");
-        run(&directory.0, "200 OK", &["--baseline", "missing"]);
+        run(&directory.0, Ok(()), &["--baseline", "missing"]);
     }
 
     #[cfg(feature = "plot")]
     #[test]
     fn last_duration_requires_the_same_load() {
         let directory = TemporaryDirectory::new("duration");
-        run(&directory.0, "200 OK", &[]);
+        run(&directory.0, Ok(()), &[]);
         let new = directory.0.join("id/new");
         let duration = |iterations| last_duration(&new, &Load::SharedIterations { iterations });
         assert!(duration(5).is_some_and(|duration| !duration.is_zero()));

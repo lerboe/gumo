@@ -1,4 +1,4 @@
-# gumo: HTTP load generator benchmarking tool
+# gumo: load generator benchmarking tool
 
 [![Crates.io][crates-badge]][crates-url]
 [![MIT licensed][mit-badge]][mit-url]
@@ -11,11 +11,38 @@
 [actions-badge]: https://github.com/lerboe/gumo/actions/workflows/ci.yml/badge.svg
 [actions-url]: https://github.com/lerboe/gumo/actions/workflows/ci.yml
 
-gumo ([guete morge](https://studyinginswitzerland.com/swiss-greeting/)) is a benchmarking tool specifically designed for web servers. Unlike other code performance tools, e.g., [criterion](https://crates.io/crates/criterion), gumo allows you to benchmark at a constant load. This is important for web servers in order to quantify high latency artifacts, e.g., the p99 request latency. This is known as the [coordinated omission effect](https://redhatperf.github.io/post/coordinated-omission/). gumo is packaged as a [library][crates-url] and as a command-line tool.
+gumo ([guete morge](https://studyinginswitzerland.com/swiss-greeting/)) is a benchmarking tool for servers. Unlike other code performance tools, e.g., [criterion](https://crates.io/crates/criterion), gumo allows you to benchmark at a constant load. This is important in order to quantify high latency artifacts, e.g., the p99 request latency. This is known as the [coordinated omission effect](https://redhatperf.github.io/post/coordinated-omission/). gumo is packaged as a [library][crates-url] and as a command-line tool.
+
+## Library
+
+The library schedules requests, measures how long they take and plots the result. What a request is
+and how it is sent is up to the benchmark, so it works for HTTP as well as for a database or your own
+protocol:
+
+```rust
+fn health(b: &mut Benchmark) {
+    let client = reqwest::Client::new();
+    b.bench_function("health", |b| {
+        b.iter(|| {
+            let request = client.get("http://localhost:3000/health");
+            async move { request.send().await?.error_for_status()?.bytes().await }
+        })
+    });
+}
+
+gumo_group!(name = benches; config = Benchmark::default().vus(16).load(Load::ramping()); targets = health);
+gumo_main!(benches);
+```
+
+`iter` takes a function that returns the future of one request. Requests that need a state of their
+own, such as a connection per virtual user, are sent by an implementation of `User`, passed to
+`iter_with_users`. gumo waits for every request to finish, so set a timeout in your client.
+
+See [example/benches/echo.rs](example/benches/echo.rs) for a complete benchmark.
 
 ## Command-line tool
 
-`gumo URL` ramps the request rate from 0 to 10,000 requests per second and plots, live in the
+`gumo URL` benchmarks a web server. It ramps the request rate from 0 to 10,000 requests per second and plots, live in the
 terminal, the measured p50 and p99 latency against the request rate:
 
 ```sh

@@ -1,12 +1,14 @@
-//! Connection handling: connects to the target and sends single requests.
+//! HTTP load: virtual users that connect to the target and send single requests.
 //!
 //! On Linux, sockets run on io_uring (see [`crate::uring`]) unless the kernel does not allow it;
 //! elsewhere, and as the fallback, they run on tokio's readiness-based sockets.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
+use gumo::User;
 use http::uri::{Authority, PathAndQuery, Scheme};
 use http::{HeaderValue, Request, Uri, Version, header};
 use http_body_util::{BodyExt, Full};
@@ -19,10 +21,15 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
-use crate::Protocol;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocol {
+    Http1,
+    Http2,
+}
 
 /// Where requests go, parsed once from the configured target address.
-pub(crate) struct Target {
+pub struct Target {
+    address: String,
     protocol: Protocol,
     scheme: Scheme,
     authority: Authority,
@@ -30,14 +37,11 @@ pub(crate) struct Target {
     port: u16,
     base_path: String,
     tls: Option<TlsConnector>,
-    /// The ring that connections use, if io_uring is available.
-    #[cfg(target_os = "linux")]
-    uring: Option<Arc<crate::uring::Driver>>,
 }
 
 impl Target {
-    /// Must be called within a tokio runtime, which drives the connections' io_uring.
-    pub(crate) fn new(target: &str, protocol: Protocol) -> Self {
+    /// Panics if `target` is not an http or https URL.
+    pub fn new(target: &str, protocol: Protocol) -> Self {
         let uri: Uri = target
             .parse()
             .unwrap_or_else(|e| panic!("gumo: invalid target address {target:?}: {e}"));
@@ -72,6 +76,7 @@ impl Target {
             TlsConnector::from(Arc::new(config))
         });
         Target {
+            address: target.to_string(),
             protocol,
             scheme,
             authority,
@@ -79,13 +84,11 @@ impl Target {
             port,
             base_path: uri.path().trim_end_matches('/').to_string(),
             tls,
-            #[cfg(target_os = "linux")]
-            uring: crate::uring::Driver::new().ok(),
         }
     }
 
     /// Points a request built against a path (`/hello?x=1`) at the target.
-    pub(crate) fn prepare(&self, request: Request<Bytes>) -> Request<Full<Bytes>> {
+    pub fn prepare(&self, request: Request<impl Into<Bytes>>) -> Request<Full<Bytes>> {
         let (mut parts, body) = request.into_parts();
         let path = parts.uri.path_and_query().map_or("/", PathAndQuery::as_str);
         let path: PathAndQuery = format!("{}{path}", self.base_path)
@@ -112,17 +115,19 @@ impl Target {
                 parts.headers.remove(header::HOST);
             }
         }
-        Request::from_parts(parts, Full::new(body))
+        Request::from_parts(parts, Full::new(body.into()))
     }
 
-    async fn connect(&self) -> Result<Sender, String> {
+    async fn connect(&self, transport: &Transport) -> Result<Sender, String> {
         #[cfg(target_os = "linux")]
-        if let Some(uring) = &self.uring {
+        if let Some(uring) = &transport.uring {
             let tcp = crate::uring::TcpStream::connect(uring, &self.host, self.port)
                 .await
                 .map_err(|e| format!("connect: {e}"))?;
             return self.secure(tcp).await;
         }
+        #[cfg(not(target_os = "linux"))]
+        let Transport {} = transport;
         let tcp = TcpStream::connect((self.host.as_str(), self.port))
             .await
             .map_err(|e| format!("connect: {e}"))?;
@@ -172,6 +177,24 @@ impl Target {
     }
 }
 
+/// How connections reach the network.
+#[derive(Clone)]
+struct Transport {
+    /// The ring that connections use, if io_uring is available.
+    #[cfg(target_os = "linux")]
+    uring: Option<Arc<crate::uring::Driver>>,
+}
+
+impl Transport {
+    /// Must be called within a tokio runtime, which drives the connections' io_uring.
+    fn new() -> Self {
+        Transport {
+            #[cfg(target_os = "linux")]
+            uring: crate::uring::Driver::new().ok(),
+        }
+    }
+}
+
 enum Sender {
     Http1(http1::SendRequest<Full<Bytes>>),
     Http2(http2::SendRequest<Full<Bytes>>),
@@ -204,43 +227,53 @@ impl Sender {
 }
 
 /// An HTTP/2 connection shared by the streams that multiplex over it.
-pub(crate) type SharedConnection = Arc<Mutex<Option<http2::SendRequest<Full<Bytes>>>>>;
-
-pub(crate) struct Outcome {
-    pub(crate) duration: Duration,
-    pub(crate) result: Result<Response, String>,
-}
-
-pub(crate) struct Response {
-    pub(crate) status: u16,
-    pub(crate) body_len: u64,
-}
+type SharedConnection = Arc<Mutex<Option<http2::SendRequest<Full<Bytes>>>>>;
 
 /// One virtual user: sends one request at a time over its connection.
-pub(crate) struct Client {
+pub struct Client {
     target: Arc<Target>,
+    transport: Transport,
     /// Some for HTTP/2, where streams share a connection; HTTP/1 connections are private.
     shared: Option<SharedConnection>,
     sender: Option<Sender>,
+    /// Whether there was a connection before.
+    connected: bool,
     timeout: Duration,
+    error_statuses: Arc<AtomicU64>,
+}
+
+/// Creates the virtual users that send requests to `target`, for
+/// [`Bencher::iter_with_users`](gumo::Bencher::iter_with_users).
+///
+/// With HTTP/2, every `streams` users in a row share a connection. A response with an error status
+/// is still a response: it does not fail the request, but is counted in `error_statuses`.
+pub fn clients(
+    target: Arc<Target>,
+    streams: usize,
+    timeout: Duration,
+    error_statuses: Arc<AtomicU64>,
+) -> impl FnMut(usize) -> Client {
+    let mut transport = None;
+    let mut shared = None;
+    move |vu| {
+        if target.protocol == Protocol::Http2 && vu.is_multiple_of(streams) {
+            shared = Some(SharedConnection::default());
+        }
+        Client {
+            target: target.clone(),
+            transport: transport.get_or_insert_with(Transport::new).clone(),
+            shared: shared.clone(),
+            sender: None,
+            connected: false,
+            timeout,
+            error_statuses: error_statuses.clone(),
+        }
+    }
 }
 
 impl Client {
-    pub(crate) fn new(
-        target: Arc<Target>,
-        shared: Option<SharedConnection>,
-        timeout: Duration,
-    ) -> Self {
-        Client {
-            target,
-            shared,
-            sender: None,
-            timeout,
-        }
-    }
-
     /// Opens the connection if there is none, or the old one was closed.
-    pub(crate) async fn connect(&mut self) -> Result<(), String> {
+    async fn connect(&mut self) -> Result<(), String> {
         if self
             .sender
             .as_ref()
@@ -251,13 +284,13 @@ impl Client {
         self.sender = None;
         let connect = async {
             match &self.shared {
-                None => self.target.connect().await,
+                None => self.target.connect(&self.transport).await,
                 Some(shared) => {
                     let mut shared = shared.lock().await;
                     if let Some(sender) = shared.as_ref().filter(|sender| !sender.is_closed()) {
                         return Ok(Sender::Http2(sender.clone()));
                     }
-                    let Sender::Http2(sender) = self.target.connect().await? else {
+                    let Sender::Http2(sender) = self.target.connect(&self.transport).await? else {
                         unreachable!("an HTTP/2 target opened an HTTP/1 connection");
                     };
                     *shared = Some(sender.clone());
@@ -271,46 +304,54 @@ impl Client {
         self.sender = Some(sender);
         Ok(())
     }
+}
 
-    pub(crate) async fn send(&mut self, request: Request<Full<Bytes>>) -> Outcome {
-        if let Err(e) = self.connect().await {
-            return Outcome {
-                duration: Duration::ZERO,
-                result: Err(e),
-            };
+impl User for Client {
+    type Request = Request<Full<Bytes>>;
+    type Error = String;
+
+    async fn ready(&mut self) -> Result<(), String> {
+        if let Err(error) = self.connect().await {
+            return Err(if self.connected {
+                error
+            } else {
+                format!("cannot connect to {}: {error}", self.target.address)
+            });
         }
-        let sender = self.sender.as_mut().expect("connected above");
+        self.connected = true;
         // Waiting for a free HTTP/2 stream is not part of the request duration.
-        if let Err(e) = sender.ready().await {
+        let sender = self.sender.as_mut().expect("connected above");
+        sender.ready().await.map_err(|e| {
             self.sender = None;
-            return Outcome {
-                duration: Duration::ZERO,
-                result: Err(e.to_string()),
-            };
-        }
-        let start = Instant::now();
+            e.to_string()
+        })
+    }
+
+    async fn send(&mut self, request: Request<Full<Bytes>>) -> Result<(), String> {
+        let sender = self.sender.as_mut().expect("ready was called before");
         let exchange = async {
             let response = sender.send(request).await?;
-            let status = response.status().as_u16();
+            let status = response.status();
             let mut body = response.into_body();
-            let mut body_len = 0;
             while let Some(frame) = body.frame().await {
-                if let Ok(data) = frame?.into_data() {
-                    body_len += data.len() as u64;
-                }
+                frame?;
             }
-            Ok::<_, hyper::Error>(Response { status, body_len })
+            Ok::<_, hyper::Error>(status)
         };
         let result = match tokio::time::timeout(self.timeout, exchange).await {
-            Ok(Ok(response)) => Ok(response),
+            Ok(Ok(status)) => {
+                if status.as_u16() >= 400 {
+                    self.error_statuses.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            }
             Ok(Err(e)) => Err(e.to_string()),
             Err(_) => Err("request timed out".to_string()),
         };
-        let duration = start.elapsed();
         if result.is_err() && matches!(self.sender, Some(Sender::Http1(_))) {
             // An HTTP/1 connection is unusable after an aborted exchange.
             self.sender = None;
         }
-        Outcome { duration, result }
+        result
     }
 }

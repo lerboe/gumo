@@ -1,4 +1,4 @@
-//! How many requests gumo sends per second from a single thread: `cargo bench --bench throughput`.
+//! How many requests gumo sends per second from a single thread: `cargo bench -p cli`.
 //!
 //! The target is an in-process hyper server running on its own multi-threaded runtime, so that
 //! the server is not the bottleneck. Every sample opens fresh connections and then sends
@@ -6,12 +6,15 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use bytes::Bytes;
+use cli::http::{Protocol, Target, clients};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use gumo::http::{Request, Response};
-use gumo::{Load, Protocol};
+use gumo::Load;
+use http::{Request, Response};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
@@ -20,6 +23,8 @@ use hyper_util::server::conn::auto;
 
 /// Concurrent requests: HTTP/1.1 connections, or streams on a single HTTP/2 connection.
 const CONCURRENCY: [usize; 3] = [1, 16, 64];
+
+const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Serves `ok` over HTTP/1.1 and HTTP/2 (prior knowledge) on a background runtime.
 fn start_server() -> SocketAddr {
@@ -50,30 +55,39 @@ fn start_server() -> SocketAddr {
 }
 
 /// Sends `iterations` requests and returns how long that took, excluding connection setup.
-fn send(gumo: &mut Option<gumo::Benchmark>, iterations: u64) -> Duration {
+fn send(
+    gumo: &mut Option<gumo::Benchmark>,
+    target: &Arc<Target>,
+    streams: usize,
+    iterations: u64,
+) -> Duration {
     let configured = gumo
         .take()
         .expect("gumo is put back after every sample")
         .load(Load::SharedIterations { iterations });
-    let measurement = configured.measure(|| Request::get("/").body("").unwrap(), None);
+    let error_statuses = Arc::new(AtomicU64::new(0));
+    let measurement = configured.measure(
+        |b| {
+            b.iter_with_users(
+                clients(target.clone(), streams, TIMEOUT, error_statuses.clone()),
+                || target.prepare(Request::get("/").body("").unwrap()),
+            )
+        },
+        None,
+    );
     *gumo = Some(configured);
 
     let metrics = measurement.metrics;
-    // `passes` counts failed requests, as in k6.
-    assert_eq!(
-        metrics.http_req_failed.passes, 0,
-        "{:?}",
-        measurement.errors
-    );
-    assert_eq!(metrics.http_reqs.count, iterations);
-    if metrics.http_reqs.rate == 0.0 {
+    assert_eq!(measurement.errors.len(), 0, "{:?}", measurement.errors);
+    assert_eq!(metrics.iterations.count, iterations);
+    if metrics.iterations.rate == 0.0 {
         return Duration::ZERO;
     }
-    Duration::from_secs_f64(metrics.http_reqs.count as f64 / metrics.http_reqs.rate)
+    Duration::from_secs_f64(metrics.iterations.count as f64 / metrics.iterations.rate)
 }
 
 fn single_thread(c: &mut Criterion) {
-    let target = format!("http://{}", start_server());
+    let address = format!("http://{}", start_server());
     let mut group = c.benchmark_group("single_thread");
     group.throughput(Throughput::Elements(1));
     for (name, protocol) in [("http1", Protocol::Http1), ("http2", Protocol::Http2)] {
@@ -82,17 +96,15 @@ fn single_thread(c: &mut Criterion) {
                 Protocol::Http1 => (concurrency, 1),
                 Protocol::Http2 => (1, concurrency),
             };
+            let target = Arc::new(Target::new(&address, protocol));
             let mut gumo = Some(
                 gumo::Benchmark::default()
                     .threads(1)
-                    .target(target.as_str())
-                    .protocol(protocol)
-                    .connections(connections)
-                    .streams(streams)
+                    .vus(connections * streams)
                     .warm_up_time(Duration::ZERO),
             );
             group.bench_function(BenchmarkId::new(name, concurrency), |b| {
-                b.iter_custom(|iterations| send(&mut gumo, iterations))
+                b.iter_custom(|iterations| send(&mut gumo, &target, streams, iterations))
             });
         }
     }

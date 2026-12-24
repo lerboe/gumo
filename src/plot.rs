@@ -531,10 +531,7 @@ mod tests {
         let offset = Duration::from_secs_f64(seconds);
         for outcome in [
             SampleOutcome::Sent,
-            SampleOutcome::Response {
-                status: 200,
-                duration: latency,
-            },
+            SampleOutcome::Response { duration: latency },
         ] {
             curve.add(Sample { offset, outcome });
         }
@@ -586,7 +583,6 @@ mod tests {
         curve.add(Sample {
             offset: slow,
             outcome: SampleOutcome::Response {
-                status: 200,
                 duration: Duration::from_millis(1),
             },
         });

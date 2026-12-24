@@ -1,137 +1,185 @@
-use std::collections::HashSet;
 use std::convert::Infallible;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use bytes::Bytes;
-use gumo::http::{Request, Response, Version};
-use gumo::{Benchmark, Load, Measurement, Protocol};
-use http_body_util::Full;
-use hyper::body::Incoming;
-use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto;
+use gumo::{Benchmark, Load, SampleOutcome, User};
+use tokio::time::sleep;
 
-#[derive(Default)]
-struct Seen {
-    connections: AtomicUsize,
-    paths: Mutex<Vec<String>>,
-    versions: Mutex<HashSet<Version>>,
+fn benchmark(load: Load) -> Benchmark {
+    Benchmark::default().warm_up_time(Duration::ZERO).load(load)
 }
 
-/// Serves HTTP/1 and HTTP/2 (prior knowledge); `/slow` answers after 100 ms.
-fn server() -> (SocketAddr, Arc<Seen>) {
-    let seen = Arc::new(Seen::default());
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let address = listener.local_addr().unwrap();
-    let state = seen.clone();
-    std::thread::spawn(move || {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        runtime.block_on(async move {
-            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-            loop {
-                let (stream, _) = listener.accept().await.unwrap();
-                state.connections.fetch_add(1, Ordering::SeqCst);
-                let state = state.clone();
-                let service = service_fn(move |request: Request<Incoming>| {
-                    let state = state.clone();
-                    async move {
-                        let path = request.uri().path().to_string();
-                        state.versions.lock().unwrap().insert(request.version());
-                        state.paths.lock().unwrap().push(path.clone());
-                        if path == "/slow" {
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                        }
-                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("ok"))))
-                    }
-                });
-                tokio::spawn(async move {
-                    let _ = auto::Builder::new(TokioExecutor::new())
-                        .serve_connection(TokioIo::new(stream), service)
-                        .await;
-                });
-            }
-        });
-    });
-    (address, seen)
-}
-
-fn summary(id: &str) -> Measurement {
-    let path = format!(
-        "{}/target/gumo/{id}/new/summary.json",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
-}
-
-fn benchmark(address: SocketAddr) -> Benchmark {
-    Benchmark::default()
-        .target(format!("http://{address}"))
-        .warm_up_time(Duration::ZERO)
-        .load(Load::ConstantVus {
-            duration: Duration::from_millis(500),
-        })
+async fn slow() -> Result<(), Infallible> {
+    sleep(Duration::from_millis(100)).await;
+    Ok(())
 }
 
 #[test]
 fn routine_runs_per_request() {
-    let (address, seen) = server();
+    let sent = Arc::new(AtomicUsize::new(0));
     let mut calls = 0;
-    benchmark(address)
-        .connections(2)
-        .bench_function("engine-routine", |b| {
-            b.iter(|| {
-                calls += 1;
-                Request::get(format!("/n/{calls}")).body("").unwrap()
-            })
-        });
-    let metrics = summary("engine-routine").metrics;
-    let paths = seen.paths.lock().unwrap();
-    assert!(metrics.http_reqs.count > 10, "{metrics:?}");
-    assert_eq!(metrics.http_reqs.count, calls as u64);
-    assert_eq!(paths.len(), calls);
-    assert_eq!(paths.iter().collect::<HashSet<_>>().len(), calls);
-    assert_eq!(seen.connections.load(Ordering::SeqCst), 2);
+    let load = Load::ConstantVus {
+        duration: Duration::from_millis(300),
+    };
+    let metrics = benchmark(load)
+        .vus(2)
+        .measure(
+            |b| {
+                b.iter(|| {
+                    calls += 1;
+                    let sent = sent.clone();
+                    async move {
+                        sleep(Duration::from_millis(5)).await;
+                        sent.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, Infallible>("any value")
+                    }
+                })
+            },
+            None,
+        )
+        .metrics;
+    assert!(metrics.iterations.count > 10, "{metrics:?}");
+    assert_eq!(metrics.iterations.count, calls);
+    assert_eq!(sent.load(Ordering::SeqCst) as u64, calls);
+    assert!(metrics.iteration_duration.min() >= 5.0, "{metrics:?}");
 }
 
 #[test]
-fn http2_multiplexes_streams() {
-    let (address, seen) = server();
-    benchmark(address)
-        .protocol(Protocol::Http2)
-        .connections(2)
-        .streams(4)
-        .bench_function("engine-http2", |b| {
-            b.iter(|| Request::get("/").body("").unwrap())
-        });
-    let metrics = summary("engine-http2").metrics;
-    assert!(metrics.http_reqs.count > 10, "{metrics:?}");
-    assert_eq!(metrics.http_req_failed.passes, 0);
-    assert_eq!(metrics.vus_max, 8);
-    assert_eq!(seen.connections.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        *seen.versions.lock().unwrap(),
-        HashSet::from([Version::HTTP_2])
+fn errors_are_counted_by_text() {
+    let mut n = 0;
+    let (observer, samples) = mpsc::channel();
+    let measurement = benchmark(Load::SharedIterations { iterations: 100 })
+        .vus(4)
+        .measure(
+            |b| {
+                b.iter(|| {
+                    n += 1;
+                    let fails = n % 4 == 0;
+                    async move { if fails { Err("refused") } else { Ok(()) } }
+                })
+            },
+            Some(observer),
+        );
+    assert_eq!(measurement.errors["refused"], 25);
+    assert_eq!(measurement.metrics.iterations.count, 100);
+    assert_eq!(measurement.metrics.iterations_failed.value, 0.25);
+    assert_eq!(measurement.metrics.iteration_duration.count(), 75);
+    let (mut sent, mut answered, mut failed) = (0, 0, 0);
+    for sample in samples {
+        match sample.outcome {
+            SampleOutcome::Sent => sent += 1,
+            SampleOutcome::Response { .. } => answered += 1,
+            SampleOutcome::Error(_) => failed += 1,
+            SampleOutcome::Dropped => panic!("nothing is scheduled"),
+        }
+    }
+    assert_eq!((sent, answered, failed), (100, 75, 25));
+}
+
+/// Reconnects, slowly, after every failed request.
+struct Connection {
+    connected: bool,
+    connects: Arc<AtomicUsize>,
+}
+
+impl User for Connection {
+    /// Whether to succeed.
+    type Request = bool;
+    type Error = &'static str;
+
+    async fn ready(&mut self) -> Result<(), &'static str> {
+        if !self.connected {
+            slow().await.unwrap();
+            self.connected = true;
+            self.connects.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    async fn send(&mut self, succeed: bool) -> Result<(), &'static str> {
+        assert!(self.connected);
+        self.connected = succeed;
+        succeed.then_some(()).ok_or("disconnected")
+    }
+}
+
+#[test]
+fn users_keep_their_state_and_getting_ready_is_not_measured() {
+    let connects = Arc::new(AtomicUsize::new(0));
+    let mut n = 0;
+    let measurement = benchmark(Load::SharedIterations { iterations: 50 })
+        .vus(2)
+        .measure(
+            |b| {
+                b.iter_with_users(
+                    |_| Connection {
+                        connected: false,
+                        connects: connects.clone(),
+                    },
+                    || {
+                        n += 1;
+                        n != 10
+                    },
+                )
+            },
+            None,
+        );
+    assert_eq!(measurement.errors["disconnected"], 1);
+    // One per user, and one more after the failed request.
+    assert_eq!(connects.load(Ordering::SeqCst), 3);
+    let duration = measurement.metrics.iteration_duration;
+    assert!(duration.max() < 50.0, "{duration:?}");
+}
+
+struct Unreachable;
+
+impl User for Unreachable {
+    type Request = ();
+    type Error = &'static str;
+
+    async fn ready(&mut self) -> Result<(), &'static str> {
+        Err("cannot connect")
+    }
+
+    async fn send(&mut self, _: ()) -> Result<(), &'static str> {
+        unreachable!("never ready")
+    }
+}
+
+#[test]
+#[should_panic(expected = "gumo: cannot connect")]
+fn users_that_never_get_ready_abort() {
+    benchmark(Load::ramping()).measure(|b| b.iter_with_users(|_| Unreachable, || ()), None);
+}
+
+#[test]
+#[should_panic(expected = "gumo: a request panicked")]
+fn panicking_requests_abort() {
+    let mut n = 0;
+    benchmark(Load::SharedIterations { iterations: 100 }).measure(
+        |b| {
+            b.iter(|| {
+                n += 1;
+                let result = if n == 10 { Err("broken") } else { Ok(n) };
+                async move { Ok::<_, Infallible>(result.unwrap()) }
+            })
+        },
+        None,
     );
 }
 
 #[test]
 fn busy_virtual_users_drop_arrivals() {
-    let (address, _) = server();
-    benchmark(address)
-        .connections(1)
-        .load(Load::ConstantArrivalRate {
-            rate: 100,
-            duration: Duration::from_secs(1),
-        })
-        .bench_function("engine-dropped", |b| {
-            b.iter(|| Request::get("/slow").body("").unwrap())
-        });
-    let metrics = summary("engine-dropped").metrics;
-    let sent = metrics.http_reqs.count;
+    let load = Load::ConstantArrivalRate {
+        rate: 100,
+        duration: Duration::from_secs(1),
+    };
+    let metrics = benchmark(load)
+        .vus(1)
+        .measure(|b| b.iter(slow), None)
+        .metrics;
+    let sent = metrics.iterations.count;
     let dropped = metrics.dropped_iterations.count;
     assert!((5..=15).contains(&sent), "{metrics:?}");
     assert_eq!(sent + dropped, 100, "{metrics:?}");
@@ -139,31 +187,32 @@ fn busy_virtual_users_drop_arrivals() {
 
 #[test]
 fn ramping_stops_once_the_target_falls_behind() {
-    let (address, _) = server();
     // One virtual user gets at most 10 responses per second. The generated rate averages 350 in
     // the fourth second, the first one more than 3 * 100 above that, so the sixth is the last.
-    let metrics = benchmark(address)
-        .connections(1)
-        .load(Load::Ramping {
-            start_rate: 0,
-            inc_per_s: 100,
-        })
-        .measure(|| Request::get("/slow").body("").unwrap(), None)
+    let metrics = benchmark(Load::ramping())
+        .vus(1)
+        .measure(|b| b.iter(slow), None)
         .metrics;
-    let arrived = metrics.http_reqs.count + metrics.dropped_iterations.count;
+    let arrived = metrics.iterations.count + metrics.dropped_iterations.count;
     assert!((1750..=2000).contains(&arrived), "{metrics:?}");
 }
 
 #[test]
 fn shared_iterations_send_exactly_that_many_on_one_thread() {
-    let (address, seen) = server();
-    let measurement = benchmark(address)
+    let mut calls = 0;
+    let metrics = benchmark(Load::SharedIterations { iterations: 1_000 })
         .threads(1)
-        .connections(4)
-        .load(Load::SharedIterations { iterations: 1_000 })
-        .measure(|| Request::get("/").body("").unwrap(), None);
-    let metrics = measurement.metrics;
-    assert_eq!(metrics.http_reqs.count, 1_000, "{metrics:?}");
-    assert_eq!(metrics.http_req_failed.passes, 0);
-    assert_eq!(seen.paths.lock().unwrap().len(), 1_000);
+        .vus(4)
+        .measure(
+            |b| {
+                b.iter(|| {
+                    calls += 1;
+                    async { Ok::<_, Infallible>(()) }
+                })
+            },
+            None,
+        )
+        .metrics;
+    assert_eq!(metrics.iterations.count, 1_000, "{metrics:?}");
+    assert_eq!(calls, 1_000);
 }

@@ -1,17 +1,13 @@
 //! Load generation: drives virtual users according to the configured load.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, mpsc as std_mpsc};
+use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 
-use bytes::Bytes;
-use http::Request;
-use http_body_util::Full;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
 
-use crate::client::{Client, Outcome, Target};
-use crate::{Config, Load, Protocol, Sample, SampleOutcome, Stage, Trend};
+use crate::{Config, Load, Sample, SampleOutcome, Stage, Trend, User};
 
 /// [`Load::Ramping`] stops once the measured rate was more than this many seconds of the ramp
 /// behind the generated one, for as many seconds in a row.
@@ -28,9 +24,7 @@ const MAX_RAMPING: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 pub(crate) struct Record {
     /// Durations of the requests that got a response.
     pub(crate) durations: Trend,
-    pub(crate) status_codes: BTreeMap<u16, u64>,
     pub(crate) errors: BTreeMap<String, u64>,
-    pub(crate) data_received: u64,
     /// Arrivals that found no idle virtual user.
     pub(crate) dropped: u64,
     pub(crate) elapsed: Duration,
@@ -39,20 +33,54 @@ pub(crate) struct Record {
 impl Record {
     fn add(&mut self, outcome: Outcome) {
         match outcome.result {
-            Ok(response) => {
-                self.durations.record(outcome.duration);
-                *self.status_codes.entry(response.status).or_default() += 1;
-                self.data_received += response.body_len;
-            }
+            Ok(()) => self.durations.record(outcome.duration),
             Err(error) => *self.errors.entry(error).or_default() += 1,
         }
     }
 }
 
-/// A virtual user reporting back: it finished a request (or connected) and is idle again.
+struct Outcome {
+    duration: Duration,
+    result: Result<(), String>,
+}
+
+/// A virtual user reporting back: it finished a request (or got ready) and is idle again.
 struct Done {
     vu: usize,
     outcome: Option<Outcome>,
+    /// The code of the benchmark panicked, so this virtual user is gone.
+    panicked: bool,
+}
+
+/// How a virtual user reports back.
+struct Reporter {
+    vu: usize,
+    done: mpsc::UnboundedSender<Done>,
+}
+
+impl Reporter {
+    /// Returns whether the engine is still there.
+    fn report(&self, outcome: Option<Outcome>) -> bool {
+        let done = Done {
+            vu: self.vu,
+            outcome,
+            panicked: false,
+        };
+        self.done.send(done).is_ok()
+    }
+}
+
+impl Drop for Reporter {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // Fails if the engine is gone already.
+            let _ = self.done.send(Done {
+                vu: self.vu,
+                outcome: None,
+                panicked: true,
+            });
+        }
+    }
 }
 
 enum Phase {
@@ -126,12 +154,13 @@ impl RateMonitor {
 
 /// Runs the warm-up and the measured phase, reporting every request of the measured phase to
 /// `observer` as it completes.
-pub(crate) async fn run<F: FnMut() -> Request<Bytes>>(
+pub(crate) async fn run<U: User>(
     config: &Config,
-    routine: F,
+    users: impl FnMut(usize) -> U,
+    routine: impl FnMut() -> U::Request,
     observer: Option<std_mpsc::Sender<Sample>>,
 ) -> Record {
-    let mut engine = Engine::start(config, routine).await;
+    let mut engine = Engine::start(config, users, routine).await;
     if !config.warm_up_time.is_zero() {
         engine.phase(Phase::Closed, config.warm_up_time).await;
     }
@@ -194,59 +223,53 @@ pub(crate) async fn run<F: FnMut() -> Request<Bytes>>(
     engine.phase(phase, duration).await
 }
 
-struct Engine<'a, F> {
-    target: Arc<Target>,
+struct Engine<U: User, F> {
     routine: F,
     /// One request channel per virtual user.
-    vus: Vec<mpsc::Sender<Request<Full<Bytes>>>>,
+    vus: Vec<mpsc::Sender<U::Request>>,
     idle: VecDeque<usize>,
     /// When each virtual user was handed its current request.
     sent: Vec<Instant>,
     done: mpsc::UnboundedReceiver<Done>,
-    config: &'a Config,
     observer: Option<std_mpsc::Sender<Sample>>,
     /// Start of the current phase; samples are reported relative to it.
     phase_start: Instant,
 }
 
-impl<'a, F: FnMut() -> Request<Bytes>> Engine<'a, F> {
-    /// Spawns the virtual users and waits until all of them are connected.
-    async fn start(config: &'a Config, routine: F) -> Self {
-        assert!(config.connections > 0, "gumo: connections must be positive");
-        let target = Arc::new(Target::new(&config.target, config.protocol));
-        let streams = match config.protocol {
-            Protocol::Http1 => 1,
-            Protocol::Http2 => {
-                assert!(config.streams > 0, "gumo: streams must be positive");
-                config.streams
-            }
-        };
+impl<U: User, F: FnMut() -> U::Request> Engine<U, F> {
+    /// Spawns the virtual users and waits until all of them are ready.
+    async fn start(config: &Config, mut users: impl FnMut(usize) -> U, routine: F) -> Self {
+        assert!(config.vus > 0, "gumo: vus must be positive");
         let (done_tx, done) = mpsc::unbounded_channel();
-        let mut vus = Vec::new();
-        for _ in 0..config.connections {
-            let shared = (config.protocol == Protocol::Http2).then(|| Arc::new(Mutex::new(None)));
-            for _ in 0..streams {
-                let client = Client::new(target.clone(), shared.clone(), config.timeout);
+        let vus: Vec<_> = (0..config.vus)
+            .map(|vu| {
                 let (tx, rx) = mpsc::channel(1);
-                tokio::spawn(virtual_user(vus.len(), client, rx, done_tx.clone()));
-                vus.push(tx);
-            }
-        }
+                let reporter = Reporter {
+                    vu,
+                    done: done_tx.clone(),
+                };
+                tokio::spawn(virtual_user(users(vu), rx, reporter));
+                tx
+            })
+            .collect();
         let mut engine = Engine {
-            target,
             routine,
             idle: VecDeque::with_capacity(vus.len()),
             sent: vec![Instant::now(); vus.len()],
             vus,
             done,
-            config,
             observer: None,
             phase_start: Instant::now(),
         };
         while engine.idle.len() < engine.vus.len() {
-            let Done { vu, outcome } = engine.recv().await;
+            let Done {
+                vu,
+                outcome,
+                panicked,
+            } = engine.recv().await;
+            assert!(!panicked, "gumo: a virtual user panicked");
             if let Some(Outcome { result: Err(e), .. }) = outcome {
-                panic!("gumo: cannot connect to {}: {e}", engine.config.target);
+                panic!("gumo: {e}");
             }
             engine.idle.push_back(vu);
         }
@@ -261,11 +284,11 @@ impl<'a, F: FnMut() -> Request<Bytes>> Engine<'a, F> {
     }
 
     fn handle(&mut self, done: Done, record: &mut Record) {
+        assert!(!done.panicked, "gumo: a request panicked");
         if let Some(outcome) = done.outcome {
             if self.observer.is_some() {
                 let outcome = match &outcome.result {
-                    Ok(response) => SampleOutcome::Response {
-                        status: response.status,
+                    Ok(()) => SampleOutcome::Response {
                         duration: outcome.duration,
                     },
                     Err(error) => SampleOutcome::Error(error.clone()),
@@ -296,7 +319,7 @@ impl<'a, F: FnMut() -> Request<Bytes>> Engine<'a, F> {
         let Some(vu) = self.idle.pop_front() else {
             return false;
         };
-        let request = self.target.prepare((self.routine)());
+        let request = (self.routine)();
         self.sent[vu] = Instant::now();
         self.vus[vu]
             .try_send(request)
@@ -376,22 +399,31 @@ impl<'a, F: FnMut() -> Request<Bytes>> Engine<'a, F> {
     }
 }
 
-async fn virtual_user(
-    vu: usize,
-    mut client: Client,
-    mut requests: mpsc::Receiver<Request<Full<Bytes>>>,
-    done: mpsc::UnboundedSender<Done>,
+async fn virtual_user<U: User>(
+    mut user: U,
+    mut requests: mpsc::Receiver<U::Request>,
+    reporter: Reporter,
 ) {
-    let outcome = client.connect().await.err().map(|e| Outcome {
+    let failed = |error: U::Error| Outcome {
         duration: Duration::ZERO,
-        result: Err(e),
-    });
-    if done.send(Done { vu, outcome }).is_err() {
+        result: Err(error.to_string()),
+    };
+    if !reporter.report(user.ready().await.err().map(failed)) {
         return;
     }
     while let Some(request) = requests.recv().await {
-        let outcome = Some(client.send(request).await);
-        if done.send(Done { vu, outcome }).is_err() {
+        let outcome = match user.ready().await {
+            Err(error) => failed(error),
+            Ok(()) => {
+                let start = Instant::now();
+                let result = user.send(request).await;
+                Outcome {
+                    duration: start.elapsed(),
+                    result: result.map_err(|error| error.to_string()),
+                }
+            }
+        };
+        if !reporter.report(Some(outcome)) {
             return;
         }
     }

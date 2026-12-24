@@ -1,10 +1,13 @@
 //! Benchmarks the echo server with gumo: `cargo bench -p example [FILTER]`.
+//!
+//! gumo decides when to send a request and measures it; sending it is up to the benchmark, which
+//! uses reqwest.
 
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use gumo::http::Request;
-use gumo::{Benchmark, BenchmarkId, Load, Protocol, Stage, gumo_group, gumo_main};
+use gumo::{Benchmark, BenchmarkId, Load, Stage, gumo_group, gumo_main};
+use reqwest::{Client, ClientBuilder, RequestBuilder};
 
 /// Starts the echo server on a free port in a background runtime.
 fn start_server() -> SocketAddr {
@@ -23,37 +26,58 @@ fn start_server() -> SocketAddr {
     address
 }
 
-/// Closed model: every connection sends its next request as soon as the last one is done.
+fn client() -> ClientBuilder {
+    Client::builder().timeout(Duration::from_secs(10))
+}
+
+/// Sends a request and reads the whole response; an error status is an error.
+async fn send(request: RequestBuilder) -> reqwest::Result<()> {
+    let response = request.send().await?.error_for_status()?;
+    response.bytes().await?;
+    Ok(())
+}
+
+/// Closed model: every virtual user sends its next request as soon as the last one is done.
 fn echo_body_size(b: &mut Benchmark) {
+    let url = format!("http://{}/echo", start_server());
+    let client = client().build().unwrap();
     let mut group = b.benchmark_group("echo");
     for size in [0, 1024, 64 * 1024] {
         let body = vec![b'x'; size];
         group.bench_with_input(BenchmarkId::new("post", size), &body, |b, body| {
             b.iter(|| {
-                Request::post("/echo")
-                    .header("content-type", "application/octet-stream")
-                    .body(body.clone())
-                    .unwrap()
+                send(
+                    client
+                        .post(&url)
+                        .header("content-type", "application/octet-stream")
+                        .body(body.clone()),
+                )
             })
         });
     }
     group.finish();
 }
 
-/// The same load over HTTP/1.1 and over HTTP/2, with 8 streams per connection.
+/// The same load over HTTP/1.1, with a connection per virtual user, and over a single HTTP/2
+/// connection.
 fn protocols(b: &mut Benchmark) {
+    let url = format!("http://{}/health", start_server());
     let mut group = b.benchmark_group("protocol");
-    group.connections(8).streams(8);
-    for (name, protocol) in [("http1", Protocol::Http1), ("http2", Protocol::Http2)] {
-        group.protocol(protocol).bench_function(name, |b| {
-            b.iter(|| Request::get("/health").body("").unwrap())
-        });
+    group.vus(64);
+    for (name, client) in [
+        ("http1", client().http1_only()),
+        ("http2", client().http2_prior_knowledge()),
+    ] {
+        let client = client.build().unwrap();
+        group.bench_function(name, |b| b.iter(|| send(client.get(&url))));
     }
     group.finish();
 }
 
 /// Open model: a fixed arrival rate, and a ramp up and back down. A fresh request per call.
 fn arrival_rate(b: &mut Benchmark) {
+    let server = format!("http://{}", start_server());
+    let client = client().build().unwrap();
     let mut group = b.benchmark_group("arrival_rate");
     let mut n = 0u64;
     group.load(Load::ConstantArrivalRate {
@@ -63,7 +87,8 @@ fn arrival_rate(b: &mut Benchmark) {
     group.bench_function("constant", |b| {
         b.iter(|| {
             n += 1;
-            Request::post("/echo").body(format!("request {n}")).unwrap()
+            let request = client.post(format!("{server}/echo"));
+            send(request.body(format!("request {n}")))
         })
     });
     group.load(Load::CustomEnvelope {
@@ -80,15 +105,14 @@ fn arrival_rate(b: &mut Benchmark) {
         ],
     });
     group.bench_function("ramp", |b| {
-        b.iter(|| Request::get("/health").body("").unwrap())
+        b.iter(|| send(client.get(format!("{server}/health"))))
     });
     group.finish();
 }
 
 fn config() -> Benchmark {
     Benchmark::default()
-        .target(format!("http://{}", start_server()))
-        .connections(16)
+        .vus(16)
         .warm_up_time(Duration::from_secs(1))
         .load(Load::ConstantVus {
             duration: Duration::from_secs(5),

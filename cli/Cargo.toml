@@ -9,5 +9,29 @@ name = "gumo"
 path = "src/main.rs"
 
 [dependencies]
+bytes = "1"
 clap = { version = "4", features = ["derive"] }
 gumo = { path = "..", version = "0.1.0" }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rustls-native-certs = "0.8"
+tokio = { version = "1.54", features = ["net", "rt", "sync", "time"] }
+tokio-rustls = "0.26"
+
+[dev-dependencies]
+criterion = "0.8.2"
+hyper = { version = "1", features = ["server"] }
+hyper-util = { version = "0.1", features = ["server-auto"] }
+tokio = { version = "1.54", features = ["rt-multi-thread"] }
+
+[[bench]]
+name = "throughput"
+harness = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = "0.7.15"
+libc = "0.2.191"
+slab = "0.4.12"
+socket2 = "0.6.5"
