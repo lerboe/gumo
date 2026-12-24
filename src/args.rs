@@ -26,7 +26,8 @@ pub(crate) struct Args {
     /// Send a single request per benchmark to check that it works, without saving any results.
     #[arg(long)]
     pub(crate) test: bool,
-    /// Plot latency against the request rate during benchmarks that vary the rate.
+    /// Plot during the benchmarks: latency against the request rate if the load varies the rate,
+    /// or else the latency distribution.
     #[cfg(feature = "plot")]
     #[arg(long, conflicts_with_all = ["list", "test"])]
     pub(crate) plot: bool,

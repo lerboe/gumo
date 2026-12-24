@@ -61,6 +61,26 @@ impl Load {
             inc_per_s: 100,
         }
     }
+
+    /// How a benchmark with this load is plotted: as a latency throughput curve if the load is
+    /// meant to vary the request rate, or else as a histogram.
+    pub fn default_vis(&self) -> Visualization {
+        match self {
+            Load::CustomEnvelope { .. } | Load::Ramping { .. } => Visualization::LatencyThroughput,
+            Load::ConstantVus { .. }
+            | Load::ConstantArrivalRate { .. }
+            | Load::SharedIterations { .. } => Visualization::HdrHistogram,
+        }
+    }
+}
+
+/// What to plot during a benchmark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Visualization {
+    /// The p50 and p99 latency against the request rate.
+    LatencyThroughput,
+    /// The distribution of all latencies: latency against the percentile.
+    HdrHistogram,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -136,14 +156,7 @@ pub struct Bencher<'a> {
     observer: Option<mpsc::Sender<Sample>>,
     /// The plot to draw during the benchmark, instead of notifying the observer.
     #[cfg(feature = "plot")]
-    plot: Option<PlotOptions>,
-}
-
-#[cfg(feature = "plot")]
-struct PlotOptions {
-    title: String,
-    curve: plot::Curve,
-    screen: plot::Screen,
+    plot: Option<(plot::View, plot::Screen)>,
 }
 
 impl Bencher<'_> {
@@ -169,13 +182,8 @@ impl Bencher<'_> {
         routine: impl FnMut() -> U::Request,
     ) {
         #[cfg(feature = "plot")]
-        if let Some(PlotOptions {
-            title,
-            curve,
-            screen,
-        }) = self.plot.take()
-        {
-            let (plot, samples) = plot::Plot::start(title, curve, screen);
+        if let Some((view, screen)) = self.plot.take() {
+            let (plot, samples) = plot::Plot::start(view, screen);
             let run = engine::run(self.config, users, routine, Some(samples));
             self.record = Some(self.runtime.block_on(run));
             plot.finish();
@@ -346,11 +354,13 @@ impl Benchmark {
         bencher.into_measurement()
     }
 
-    /// Like [`Benchmark::measure`], but plots latency against the request rate on the whole
+    /// Like [`Benchmark::measure`], but plots the load's [default visualization] on the whole
     /// terminal until the user quits, which ends the process if the load test is still running.
     ///
-    /// Nothing is plotted if the load does not vary the request rate, or if the standard output
-    /// is not a terminal.
+    /// Nothing is plotted if the standard output is not a terminal, or if the load has stages but
+    /// they do not vary the request rate.
+    ///
+    /// [default visualization]: Load::default_vis
     #[cfg(feature = "plot")]
     pub fn measure_with_plot(
         &self,
@@ -358,13 +368,11 @@ impl Benchmark {
         f: impl FnOnce(&mut Bencher),
     ) -> Measurement {
         let mut bencher = self.bencher(&self.config);
-        bencher.plot = plot::Curve::new(&self.config.load, None)
-            .filter(|_| plot::Plot::is_supported())
-            .map(|curve| PlotOptions {
-                title: title.into(),
-                curve,
-                screen: plot::Screen::Full,
-            });
+        if plot::Plot::is_supported() {
+            let load = &self.config.load;
+            bencher.plot = plot::View::new(title.into(), load.default_vis(), load, None)
+                .map(|view| (view, plot::Screen::Full));
+        }
         f(&mut bencher);
         bencher.into_measurement()
     }
@@ -433,12 +441,9 @@ impl Benchmark {
         let mut bencher = self.bencher(&config);
         #[cfg(feature = "plot")]
         {
-            let curve = self.curve(&full_id, &config.load, &base);
-            bencher.plot = curve.map(|curve| PlotOptions {
-                title: full_id.clone(),
-                curve,
-                screen: plot::Screen::Inline,
-            });
+            bencher.plot = self
+                .view(&full_id, &config.load, &base)
+                .map(|view| (view, plot::Screen::Inline));
         }
         f(&mut bencher);
         let measurement = bencher.into_measurement();
@@ -465,10 +470,10 @@ impl Benchmark {
         print_measurement(&full_id, &measurement, change.as_ref());
     }
 
-    /// The curve to plot, if the user asked for it and there is one. `last_run` is the directory
-    /// with the results of the previous run.
+    /// What to plot, if the user asked for it and it is possible. `last_run` is the directory with
+    /// the results of the previous run.
     #[cfg(feature = "plot")]
-    fn curve(&self, full_id: &str, load: &Load, last_run: &Path) -> Option<plot::Curve> {
+    fn view(&self, full_id: &str, load: &Load, last_run: &Path) -> Option<plot::View> {
         if !self.args.plot {
             return None;
         }
@@ -476,11 +481,12 @@ impl Benchmark {
             eprintln!("gumo: not plotting {full_id}, the output is not a terminal");
             return None;
         }
-        let curve = plot::Curve::new(load, last_duration(last_run, load));
-        if curve.is_none() {
+        let last_run = last_duration(last_run, load);
+        let view = plot::View::new(full_id.to_string(), load.default_vis(), load, last_run);
+        if view.is_none() {
             eprintln!("gumo: not plotting {full_id}, its load does not vary the request rate");
         }
-        curve
+        view
     }
 }
 
@@ -735,6 +741,25 @@ mod tests {
     impl Drop for TemporaryDirectory {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn default_visualizations() {
+        let duration = Duration::from_secs(1);
+        let envelope = Load::CustomEnvelope {
+            start_rate: 0,
+            stages: Vec::new(),
+        };
+        for load in [Load::ramping(), envelope] {
+            assert_eq!(load.default_vis(), Visualization::LatencyThroughput);
+        }
+        for load in [
+            Load::ConstantVus { duration },
+            Load::ConstantArrivalRate { rate: 1, duration },
+            Load::SharedIterations { iterations: 1 },
+        ] {
+            assert_eq!(load.default_vis(), Visualization::HdrHistogram);
         }
     }
 
