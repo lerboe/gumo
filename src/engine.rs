@@ -79,22 +79,22 @@ pub(crate) async fn run<F: FnMut() -> Request<Bytes>>(
         Load::ConstantArrivalRate { rate, duration } => (
             Phase::Open(vec![Ramp {
                 duration: duration.as_secs_f64(),
-                from: *rate,
-                to: *rate,
+                from: *rate as f64,
+                to: *rate as f64,
             }]),
             *duration,
         ),
         Load::RampingArrivalRate { start_rate, stages } => {
-            let mut from = *start_rate;
+            let mut from = *start_rate as f64;
             let ramps = stages
                 .iter()
                 .map(|&Stage { duration, target }| {
                     let ramp = Ramp {
                         duration: duration.as_secs_f64(),
                         from,
-                        to: target,
+                        to: target as f64,
                     };
-                    from = target;
+                    from = target as f64;
                     ramp
                 })
                 .collect();

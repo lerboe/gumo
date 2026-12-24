@@ -57,7 +57,7 @@ fn arrival_rate(b: &mut Benchmark) {
     let mut group = b.benchmark_group("arrival_rate");
     let mut n = 0u64;
     group.load(Load::ConstantArrivalRate {
-        rate: 2_000.0,
+        rate: 2_000,
         duration: Duration::from_secs(5),
     });
     group.bench_function("constant", |b| {
@@ -67,15 +67,15 @@ fn arrival_rate(b: &mut Benchmark) {
         })
     });
     group.load(Load::RampingArrivalRate {
-        start_rate: 0.0,
+        start_rate: 0,
         stages: vec![
             Stage {
                 duration: Duration::from_secs(3),
-                target: 5_000.0,
+                target: 5_000,
             },
             Stage {
                 duration: Duration::from_secs(3),
-                target: 0.0,
+                target: 0,
             },
         ],
     });

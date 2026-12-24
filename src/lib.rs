@@ -27,7 +27,7 @@ pub enum Protocol {
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Stage {
     pub duration: Duration,
-    pub target: f64,
+    pub target: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -36,11 +36,11 @@ pub enum Load {
         duration: Duration,
     },
     ConstantArrivalRate {
-        rate: f64,
+        rate: usize,
         duration: Duration,
     },
     RampingArrivalRate {
-        start_rate: f64,
+        start_rate: usize,
         stages: Vec<Stage>,
     },
     /// Every virtual user sends its next request as soon as the last one finished, until

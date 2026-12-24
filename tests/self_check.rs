@@ -50,7 +50,7 @@ fn bench_writes_summary() {
         .connections(4)
         .warm_up_time(Duration::from_millis(200))
         .load(Load::ConstantArrivalRate {
-            rate: 200.0,
+            rate: 200,
             duration: Duration::from_secs(1),
         });
     let request = || {
@@ -87,15 +87,15 @@ fn bench_writes_summary() {
     group
         .warm_up_time(Duration::ZERO)
         .load(Load::RampingArrivalRate {
-            start_rate: 0.0,
+            start_rate: 0,
             stages: vec![
                 Stage {
                     duration: Duration::from_secs(1),
-                    target: 100.0,
+                    target: 100,
                 },
                 Stage {
                     duration: Duration::from_secs(1),
-                    target: 0.0,
+                    target: 0,
                 },
             ],
         });

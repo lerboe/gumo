@@ -124,7 +124,7 @@ fn busy_virtual_users_drop_arrivals() {
     benchmark(address)
         .connections(1)
         .load(Load::ConstantArrivalRate {
-            rate: 100.0,
+            rate: 100,
             duration: Duration::from_secs(1),
         })
         .bench_function("engine-dropped", |b| {

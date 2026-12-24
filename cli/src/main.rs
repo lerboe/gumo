@@ -32,8 +32,8 @@ struct Args {
     /// The URL to send GET requests to, e.g. http://localhost:8080/health
     url: Uri,
     /// The request rate to ramp up to, in requests per second.
-    #[arg(long, default_value_t = 10_000.0)]
-    max_rate: f64,
+    #[arg(long, default_value_t = 10_000)]
+    max_rate: usize,
     /// How long the ramp from 0 to the maximum rate takes, in seconds.
     #[arg(long, default_value_t = 60.0)]
     duration: f64,
@@ -58,7 +58,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let scheme = args.url.scheme().cloned().unwrap_or(Scheme::HTTP);
-    if !(args.max_rate > 0.0 && args.duration > 0.0 && args.timeout > 0.0) {
+    if !(args.max_rate > 0 && args.duration > 0.0 && args.timeout > 0.0) {
         eprintln!("gumo: --max-rate, --duration and --timeout must be positive");
         return ExitCode::FAILURE;
     }
@@ -82,7 +82,7 @@ fn main() -> ExitCode {
         .warm_up_time(Duration::ZERO)
         .timeout(Duration::from_secs_f64(args.timeout))
         .load(Load::RampingArrivalRate {
-            start_rate: 0.0,
+            start_rate: 0,
             stages: vec![Stage {
                 duration,
                 target: args.max_rate,
@@ -112,7 +112,7 @@ fn main() -> ExitCode {
 
     let mut app = App {
         url: args.url.to_string(),
-        curve: Curve::new(args.max_rate, duration),
+        curve: Curve::new(args.max_rate as f64, duration),
         load: Some(load),
         measurement: None,
     };
