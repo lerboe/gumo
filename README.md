@@ -59,9 +59,10 @@ precedence over what is configured in code:
 cargo bench --bench echo -- --help
 cargo bench --bench echo -- 'post/(0|1024)$'        # only matching benchmarks; --exact, --list
 cargo bench --bench echo -- --save-baseline main    # later: --baseline main
-cargo bench --bench echo -- ramp --plot             # plot the results, live
+cargo bench --bench echo -- --plot=hdr-histogram    # or latency-throughput; --no-plot
 ```
 
-`--plot` shows latency against the request rate for loads that vary the rate, `Load::Ramping` and
-`Load::CustomEnvelope`, and the latency by percentile for all others. It requires the cargo feature
-`plot`, which is enabled by default.
+In a terminal, every benchmark plots its results live: latency against the request rate for loads that
+vary the rate, `Load::Ramping` and `Load::CustomEnvelope`, and the latency by percentile for all others.
+`--plot` forces one of them, `--no-plot` turns plotting off. This requires the cargo feature `plot`,
+which is enabled by default.

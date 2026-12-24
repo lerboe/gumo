@@ -6,11 +6,13 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use args::Args;
+use cli::Args;
+#[cfg(feature = "plot")]
+use cli::Plotting;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-mod args;
+mod cli;
 mod engine;
 #[cfg(feature = "plot")]
 mod plot;
@@ -75,7 +77,7 @@ impl Load {
 }
 
 /// What to plot during a benchmark.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Visualization {
     /// The p50 and p99 latency against the request rate.
     LatencyThroughput,
@@ -293,6 +295,9 @@ impl Benchmark {
 
     /// Applies the command-line arguments of the benchmark binary; see `cargo bench -- --help`.
     /// They take precedence over what is configured in code, also for a [`BenchmarkGroup`].
+    ///
+    /// This also turns on plotting: unless there is a `--no-plot` argument, or the output is not a
+    /// terminal, every benchmark shows a [`Visualization`].
     pub fn configure_from_args(mut self) -> Self {
         self.args =
             Args::from_command_line(std::env::args_os()).unwrap_or_else(|error| error.exit());
@@ -470,20 +475,24 @@ impl Benchmark {
         print_measurement(&full_id, &measurement, change.as_ref());
     }
 
-    /// What to plot, if the user asked for it and it is possible. `last_run` is the directory with
-    /// the results of the previous run.
+    /// What to plot, if anything. `last_run` is the directory with the results of the previous run.
     #[cfg(feature = "plot")]
     fn view(&self, full_id: &str, load: &Load, last_run: &Path) -> Option<plot::View> {
-        if !self.args.plot {
-            return None;
-        }
+        let (visualization, forced) = match self.args.plotting {
+            Plotting::Off => return None,
+            Plotting::Auto => (load.default_vis(), false),
+            Plotting::Forced(visualization) => (visualization, true),
+        };
+        // Only explain why there is no plot if the user asked for it.
         if !plot::Plot::is_supported() {
-            eprintln!("gumo: not plotting {full_id}, the output is not a terminal");
+            if forced {
+                eprintln!("gumo: not plotting {full_id}, the output is not a terminal");
+            }
             return None;
         }
         let last_run = last_duration(last_run, load);
-        let view = plot::View::new(full_id.to_string(), load.default_vis(), load, last_run);
-        if view.is_none() {
+        let view = plot::View::new(full_id.to_string(), visualization, load, last_run);
+        if view.is_none() && forced {
             eprintln!("gumo: not plotting {full_id}, its load does not vary the request rate");
         }
         view

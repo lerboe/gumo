@@ -7,10 +7,24 @@ use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 use regex::Regex;
 
+#[cfg(feature = "plot")]
+use crate::Visualization;
 use crate::{Config, Load, make_filename_safe};
 
 /// Directories next to the baselines that are managed by gumo itself.
 const RESERVED_BASELINES: [&str; 3] = ["new", "base", "change"];
+
+/// What to plot during the benchmarks.
+#[cfg(feature = "plot")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Plotting {
+    /// Nothing. The default for benchmarks that do not take command-line arguments, e.g. in tests.
+    #[default]
+    Off,
+    /// The default visualization of each load.
+    Auto,
+    Forced(Visualization),
+}
 
 /// Runs the gumo benchmarks of this binary.
 #[derive(Clone, Debug, Default, Parser)]
@@ -26,11 +40,14 @@ pub(crate) struct Args {
     /// Send a single request per benchmark to check that it works, without saving any results.
     #[arg(long)]
     pub(crate) test: bool,
-    /// Plot during the benchmarks: latency against the request rate if the load varies the rate,
-    /// or else the latency distribution.
+    /// Plot this during every benchmark, instead of what suits its load best.
     #[cfg(feature = "plot")]
-    #[arg(long, conflicts_with_all = ["list", "test"])]
-    pub(crate) plot: bool,
+    #[arg(long, value_name = "VISUALIZATION", conflicts_with_all = ["list", "test"])]
+    plot: Option<Visualization>,
+    /// Do not plot anything.
+    #[cfg(feature = "plot")]
+    #[arg(long, conflicts_with = "plot")]
+    no_plot: bool,
     /// Override the warm-up time of every benchmark.
     #[arg(long, value_name = "SECONDS", value_parser = seconds)]
     warm_up_time: Option<Duration>,
@@ -62,6 +79,10 @@ pub(crate) struct Args {
     /// FILTER, compiled.
     #[arg(skip)]
     pattern: Option<Regex>,
+    /// --plot and --no-plot, combined.
+    #[cfg(feature = "plot")]
+    #[arg(skip)]
+    pub(crate) plotting: Plotting,
 }
 
 impl Args {
@@ -80,6 +101,14 @@ impl Args {
             args.pattern = Some(pattern.map_err(|error| {
                 Args::command().error(ErrorKind::ValueValidation, format!("FILTER: {error}"))
             })?);
+        }
+        #[cfg(feature = "plot")]
+        {
+            args.plotting = match args.plot {
+                Some(visualization) => Plotting::Forced(visualization),
+                None if args.no_plot => Plotting::Off,
+                None => Plotting::Auto,
+            };
         }
         Ok(args)
     }
@@ -173,6 +202,30 @@ mod tests {
             &["--save-baseline", "a", "--baseline", "b"],
         ] {
             assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[cfg(feature = "plot")]
+    #[test]
+    fn plotting() {
+        let plotting = |args| parse(args).map(|args| args.plotting).ok();
+        assert_eq!(Args::default().plotting, Plotting::Off);
+        assert_eq!(plotting(&[]), Some(Plotting::Auto));
+        assert_eq!(plotting(&["--no-plot"]), Some(Plotting::Off));
+        assert_eq!(
+            plotting(&["--plot=hdr-histogram"]),
+            Some(Plotting::Forced(Visualization::HdrHistogram))
+        );
+        assert_eq!(
+            plotting(&["--plot=latency-throughput"]),
+            Some(Plotting::Forced(Visualization::LatencyThroughput))
+        );
+        for args in [
+            &["--plot"][..],
+            &["--plot=other"],
+            &["--plot=hdr-histogram", "--no-plot"],
+        ] {
+            assert_eq!(plotting(args), None, "{args:?}");
         }
     }
 
