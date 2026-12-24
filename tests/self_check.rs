@@ -87,7 +87,7 @@ fn bench_writes_summary() {
     let mut group = b.benchmark_group("self-check-ramp");
     group
         .warm_up_time(Duration::ZERO)
-        .load(Load::RampingArrivalRate {
+        .load(Load::CustomEnvelope {
             start_rate: 0,
             stages: vec![
                 Stage {

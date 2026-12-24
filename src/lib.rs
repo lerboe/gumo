@@ -42,15 +42,32 @@ pub enum Load {
         rate: usize,
         duration: Duration,
     },
-    RampingArrivalRate {
+    CustomEnvelope {
         start_rate: usize,
         stages: Vec<Stage>,
+    },
+    /// Raises the arrival rate from `start_rate` by `inc_per_s` every second, until the target
+    /// cannot keep up: for 3 seconds in a row, responses arrive at a rate more than
+    /// `3 * inc_per_s` below the generated one. See [`Load::ramping`] for the defaults.
+    Ramping {
+        start_rate: usize,
+        inc_per_s: usize,
     },
     /// Every virtual user sends its next request as soon as the last one finished, until
     /// `iterations` requests were sent in total.
     SharedIterations {
         iterations: u64,
     },
+}
+
+impl Load {
+    /// [`Load::Ramping`] with its defaults: from 0, by 100 requests per second every second.
+    pub fn ramping() -> Self {
+        Load::Ramping {
+            start_rate: 0,
+            inc_per_s: 100,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]

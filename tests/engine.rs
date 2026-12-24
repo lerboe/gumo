@@ -138,6 +138,23 @@ fn busy_virtual_users_drop_arrivals() {
 }
 
 #[test]
+fn ramping_stops_once_the_target_falls_behind() {
+    let (address, _) = server();
+    // One virtual user gets at most 10 responses per second. The generated rate averages 350 in
+    // the fourth second, the first one more than 3 * 100 above that, so the sixth is the last.
+    let metrics = benchmark(address)
+        .connections(1)
+        .load(Load::Ramping {
+            start_rate: 0,
+            inc_per_s: 100,
+        })
+        .measure(|| Request::get("/slow").body("").unwrap(), None)
+        .metrics;
+    let arrived = metrics.http_reqs.count + metrics.dropped_iterations.count;
+    assert!((1750..=2000).contains(&arrived), "{metrics:?}");
+}
+
+#[test]
 fn shared_iterations_send_exactly_that_many_on_one_thread() {
     let (address, seen) = server();
     let measurement = benchmark(address)

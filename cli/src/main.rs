@@ -81,7 +81,7 @@ fn main() -> ExitCode {
         .streams(args.streams)
         .warm_up_time(Duration::ZERO)
         .timeout(Duration::from_secs_f64(args.timeout))
-        .load(Load::RampingArrivalRate {
+        .load(Load::CustomEnvelope {
             start_rate: 0,
             stages: vec![Stage {
                 duration,

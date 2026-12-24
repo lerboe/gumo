@@ -13,6 +13,16 @@ use tokio::time::{Instant, sleep_until};
 use crate::client::{Client, Outcome, Target};
 use crate::{Config, Load, Protocol, Sample, SampleOutcome, Stage, Trend};
 
+/// [`Load::Ramping`] stops once the measured rate was more than this many seconds of the ramp
+/// behind the generated one, for as many seconds in a row.
+const MAX_LAG: u32 = 3;
+
+/// How often [`Load::Ramping`] compares the rates, each time over the time since the last one.
+const RATE_WINDOW: Duration = Duration::from_secs(1);
+
+/// Upper bound on the duration of [`Load::Ramping`], which normally stops long before.
+const MAX_RAMPING: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
 /// Everything recorded during one measured phase.
 #[derive(Default)]
 pub(crate) struct Record {
@@ -49,7 +59,11 @@ enum Phase {
     /// Every virtual user sends its next request as soon as the last one finished.
     Closed,
     /// Requests arrive on a schedule, independent of how fast they complete.
-    Open(Vec<Ramp>),
+    Open {
+        ramps: Vec<Ramp>,
+        /// Ends the phase early, once the target cannot keep up.
+        monitor: Option<RateMonitor>,
+    },
     /// Like `Closed`, but ends once this many requests were sent instead of at a deadline.
     Iterations(u64),
 }
@@ -60,6 +74,54 @@ struct Ramp {
     duration: f64,
     from: f64,
     to: f64,
+}
+
+/// Compares the generated with the measured rate during a ramp.
+struct RateMonitor {
+    ramp: Ramp,
+    /// Offset of the end of the last window, and the responses received until then.
+    last: Option<(f64, u64)>,
+    /// Number of windows in a row, up to the last one, in which the target was too far behind.
+    behind: u32,
+}
+
+impl RateMonitor {
+    fn new(ramp: Ramp) -> Self {
+        RateMonitor {
+            ramp,
+            last: None,
+            behind: 0,
+        }
+    }
+
+    /// Whether the target fell behind, given the `responses` received until `offset` into the
+    /// ramp.
+    fn saturated(&mut self, offset: Duration, responses: u64) -> bool {
+        let offset = offset.as_secs_f64();
+        let Some((start, before)) = self.last else {
+            // Skip the first window, in which responses lag behind by their latency.
+            if offset >= RATE_WINDOW.as_secs_f64() {
+                self.last = Some((offset, responses));
+            }
+            return false;
+        };
+        let elapsed = offset - start;
+        if elapsed < RATE_WINDOW.as_secs_f64() {
+            return false;
+        }
+        self.last = Some((offset, responses));
+        // The rate is linear, so its average over the window is the rate in the middle of it.
+        let Ramp { duration, from, to } = self.ramp;
+        let slope = (to - from) / duration;
+        let generated = from + slope * (start + elapsed / 2.0);
+        let measured = (responses - before) as f64 / elapsed;
+        if generated - measured > f64::from(MAX_LAG) * slope {
+            self.behind += 1;
+        } else {
+            self.behind = 0;
+        }
+        self.behind >= MAX_LAG
+    }
 }
 
 /// Runs the warm-up and the measured phase, reporting every request of the measured phase to
@@ -77,14 +139,17 @@ pub(crate) async fn run<F: FnMut() -> Request<Bytes>>(
     let (phase, duration) = match &config.load {
         Load::ConstantVus { duration } => (Phase::Closed, *duration),
         Load::ConstantArrivalRate { rate, duration } => (
-            Phase::Open(vec![Ramp {
-                duration: duration.as_secs_f64(),
-                from: *rate as f64,
-                to: *rate as f64,
-            }]),
+            Phase::Open {
+                ramps: vec![Ramp {
+                    duration: duration.as_secs_f64(),
+                    from: *rate as f64,
+                    to: *rate as f64,
+                }],
+                monitor: None,
+            },
             *duration,
         ),
-        Load::RampingArrivalRate { start_rate, stages } => {
+        Load::CustomEnvelope { start_rate, stages } => {
             let mut from = *start_rate as f64;
             let ramps = stages
                 .iter()
@@ -99,9 +164,29 @@ pub(crate) async fn run<F: FnMut() -> Request<Bytes>>(
                 })
                 .collect();
             (
-                Phase::Open(ramps),
+                Phase::Open {
+                    ramps,
+                    monitor: None,
+                },
                 stages.iter().map(|stage| stage.duration).sum(),
             )
+        }
+        Load::Ramping {
+            start_rate,
+            inc_per_s,
+        } => {
+            assert!(*inc_per_s > 0, "gumo: inc_per_s must be positive");
+            let (from, duration) = (*start_rate as f64, MAX_RAMPING.as_secs_f64());
+            let ramp = Ramp {
+                duration,
+                from,
+                to: from + *inc_per_s as f64 * duration,
+            };
+            let phase = Phase::Open {
+                ramps: vec![ramp],
+                monitor: Some(RateMonitor::new(ramp)),
+            };
+            (phase, MAX_RAMPING)
         }
         // Not bound by time: the phase ignores its duration.
         Load::SharedIterations { iterations } => (Phase::Iterations(*iterations), Duration::ZERO),
@@ -246,7 +331,8 @@ impl<'a, F: FnMut() -> Request<Bytes>> Engine<'a, F> {
                     self.handle(done, &mut record);
                 }
             }
-            Phase::Open(ramps) => {
+            Phase::Open { ramps, mut monitor } => {
+                let mut deadline = deadline;
                 for offset in arrivals(ramps) {
                     let sleep = sleep_until(start + offset);
                     tokio::pin!(sleep);
@@ -258,6 +344,12 @@ impl<'a, F: FnMut() -> Request<Bytes>> Engine<'a, F> {
                     }
                     while let Ok(done) = self.done.try_recv() {
                         self.handle(done, &mut record);
+                    }
+                    if let Some(monitor) = &mut monitor
+                        && monitor.saturated(start.elapsed(), record.durations.count())
+                    {
+                        deadline = Instant::now();
+                        break;
                     }
                     if !self.dispatch() {
                         record.dropped += 1;
@@ -369,6 +461,38 @@ mod tests {
         assert_eq!(count(&[(1.0, 0.0, 100.0), (1.0, 100.0, 0.0)]), 100);
         assert_eq!(count(&[(1.0, 0.0, 0.0), (1.0, 0.0, 10.0)]), 5);
         assert_eq!(count(&[(4.0, 50.0, 0.0)]), 100);
+    }
+
+    /// Feeds the monitor of a ramp from 900 by 100 requests per second one window per entry of
+    /// `deviations`, each that far below the generated rate. Returns whether it saturated in each.
+    fn saturated(deviations: &[u64]) -> Vec<bool> {
+        let mut monitor = RateMonitor::new(Ramp {
+            duration: 100.0,
+            from: 900.0,
+            to: 10_900.0,
+        });
+        // The first window is skipped, even without any response.
+        assert!(!monitor.saturated(Duration::from_secs(1), 0));
+        let mut responses = 0;
+        (1..)
+            .zip(deviations)
+            .map(|(second, deviation)| {
+                assert!(!monitor.saturated(Duration::from_millis(second * 1000 + 500), responses));
+                responses += 950 + 100 * second - deviation;
+                monitor.saturated(Duration::from_secs(second + 1), responses)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn saturates_after_three_seconds_beyond_the_maximum_deviation() {
+        assert_eq!(saturated(&[301, 301, 301]), [false, false, true]);
+        assert_eq!(saturated(&[299; 5]), [false; 5]);
+        // Catching up in between starts over.
+        assert_eq!(
+            saturated(&[301, 301, 299, 301, 301, 301]),
+            [false, false, false, false, false, true]
+        );
     }
 
     #[test]

@@ -66,7 +66,7 @@ fn arrival_rate(b: &mut Benchmark) {
             Request::post("/echo").body(format!("request {n}")).unwrap()
         })
     });
-    group.load(Load::RampingArrivalRate {
+    group.load(Load::CustomEnvelope {
         start_rate: 0,
         stages: vec![
             Stage {
