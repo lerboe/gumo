@@ -161,7 +161,7 @@ pub struct Bencher<'a> {
     plot: Option<(plot::View, plot::Screen)>,
 }
 
-impl Bencher<'_> {
+impl<'a> Bencher<'a> {
     /// Runs the benchmark, calling `routine` once for every request. The future it returns sends
     /// the request and waits for the response, on a tokio runtime; how long it takes is measured.
     ///
@@ -172,7 +172,7 @@ impl Bencher<'_> {
         E: Display + Send + 'static,
         R: Future<Output = Result<T, E>> + Send + 'static,
     {
-        self.iter_with_users(|_| user::Stateless::new(), routine);
+        self.on_warmed_up(|| ()).iter(routine);
     }
 
     /// Like [`Bencher::iter`], but requests are sent by virtual users with a state of their own,
@@ -183,16 +183,29 @@ impl Bencher<'_> {
         users: impl FnMut(usize) -> U,
         routine: impl FnMut() -> U::Request,
     ) {
-        #[cfg(feature = "plot")]
-        if let Some((view, screen)) = self.plot.take() {
-            let (plot, samples) = plot::Plot::start(view, screen);
-            let run = engine::run(self.config, users, routine, Some(samples));
-            self.record = Some(self.runtime.block_on(run));
-            plot.finish();
-            return;
+        self.on_warmed_up(|| ()).iter_with_users(users, routine);
+    }
+
+    /// Calls `f` once the warm-up is done, right before the measurement starts, e.g. to reset the
+    /// statistics of the benchmarked system or to start profiling it:
+    ///
+    /// ```no_run
+    /// # use std::sync::atomic::{AtomicU64, Ordering};
+    /// # fn benchmark(b: &mut gumo::Benchmark, requests: &AtomicU64) {
+    /// b.bench_function("health", |b| {
+    ///     b.on_warmed_up(|| requests.store(0, Ordering::Relaxed))
+    ///         .iter(|| async { Ok::<_, std::io::Error>(()) })
+    /// });
+    /// # }
+    /// ```
+    ///
+    /// All requests of the warm-up are finished by then, and none is sent until `f` returns. `f`
+    /// may block, and the time it takes is not measured. It is called even if there is no warm-up.
+    pub fn on_warmed_up<W: FnOnce()>(&mut self, f: W) -> WarmedUpBencher<'_, 'a, W> {
+        WarmedUpBencher {
+            bencher: self,
+            warmed_up: f,
         }
-        let run = engine::run(self.config, users, routine, self.observer.take());
-        self.record = Some(self.runtime.block_on(run));
     }
 
     fn into_measurement(self) -> Measurement {
@@ -200,6 +213,46 @@ impl Bencher<'_> {
             .record
             .expect("gumo: the benchmark did not call Bencher::iter");
         measure(record, self.config.vus)
+    }
+}
+
+/// A [`Bencher`] that calls a function once the warm-up is done, see [`Bencher::on_warmed_up`].
+#[must_use = "the benchmark only runs when calling `iter` or `iter_with_users`"]
+pub struct WarmedUpBencher<'b, 'a, W> {
+    bencher: &'b mut Bencher<'a>,
+    warmed_up: W,
+}
+
+impl<W: FnOnce()> WarmedUpBencher<'_, '_, W> {
+    /// See [`Bencher::iter`].
+    pub fn iter<T, E, R>(self, routine: impl FnMut() -> R)
+    where
+        T: 'static,
+        E: Display + Send + 'static,
+        R: Future<Output = Result<T, E>> + Send + 'static,
+    {
+        self.iter_with_users(|_| user::Stateless::new(), routine);
+    }
+
+    /// See [`Bencher::iter_with_users`].
+    pub fn iter_with_users<U: User>(
+        self,
+        users: impl FnMut(usize) -> U,
+        routine: impl FnMut() -> U::Request,
+    ) {
+        let WarmedUpBencher { bencher, warmed_up } = self;
+        let (runtime, config) = (bencher.runtime, bencher.config);
+        #[cfg(feature = "plot")]
+        if let Some((view, screen)) = bencher.plot.take() {
+            let (plot, samples) = plot::Plot::start(view, screen);
+            let record = engine::run(runtime, config, users, routine, warmed_up, Some(samples));
+            bencher.record = Some(record);
+            plot.finish();
+            return;
+        }
+        let observer = bencher.observer.take();
+        let record = engine::run(runtime, config, users, routine, warmed_up, observer);
+        bencher.record = Some(record);
     }
 }
 

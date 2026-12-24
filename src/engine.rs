@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 
+use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
 
@@ -152,20 +153,33 @@ impl RateMonitor {
     }
 }
 
-/// Runs the warm-up and the measured phase, reporting every request of the measured phase to
-/// `observer` as it completes.
-pub(crate) async fn run<U: User>(
+/// Runs the warm-up, then `warmed_up`, and then the measured phase, reporting every request of the
+/// measured phase to `observer` as it completes.
+pub(crate) fn run<U: User>(
+    runtime: &Runtime,
     config: &Config,
     users: impl FnMut(usize) -> U,
     routine: impl FnMut() -> U::Request,
+    warmed_up: impl FnOnce(),
     observer: Option<std_mpsc::Sender<Sample>>,
 ) -> Record {
-    let mut engine = Engine::start(config, users, routine).await;
-    if !config.warm_up_time.is_zero() {
-        engine.phase(Phase::Closed, config.warm_up_time).await;
-    }
+    let mut engine = runtime.block_on(async {
+        let mut engine = Engine::start(config, users, routine).await;
+        if !config.warm_up_time.is_zero() {
+            engine.phase(Phase::Closed, config.warm_up_time).await;
+        }
+        engine
+    });
+    // Outside of the runtime, so that it may block.
+    warmed_up();
     engine.observer = observer;
-    let (phase, duration) = match &config.load {
+    let (phase, duration) = measured_phase(&config.load);
+    runtime.block_on(engine.phase(phase, duration))
+}
+
+/// The phase that generates `load`, and how long it takes.
+fn measured_phase(load: &Load) -> (Phase, Duration) {
+    let (phase, duration) = match load {
         Load::ConstantVus { duration } => (Phase::Closed, *duration),
         Load::ConstantArrivalRate { rate, duration } => (
             Phase::Open {
@@ -220,7 +234,7 @@ pub(crate) async fn run<U: User>(
         // Not bound by time: the phase ignores its duration.
         Load::SharedIterations { iterations } => (Phase::Iterations(*iterations), Duration::ZERO),
     };
-    engine.phase(phase, duration).await
+    (phase, duration)
 }
 
 struct Engine<U: User, F> {

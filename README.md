@@ -38,6 +38,9 @@ gumo_main!(benches);
 own, such as a connection per virtual user, are sent by an implementation of `User`, passed to
 `iter_with_users`. gumo waits for every request to finish, so set a timeout in your client.
 
+To tell the benchmarked system when the warm-up is over, e.g. to reset its statistics, pass a function
+to `on_warmed_up`: `b.on_warmed_up(|| server.reset()).iter(...)`.
+
 See [example/benches/echo.rs](example/benches/echo.rs) for a complete benchmark.
 
 ## Command-line tool

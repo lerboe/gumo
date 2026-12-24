@@ -77,6 +77,48 @@ fn errors_are_counted_by_text() {
     assert_eq!((sent, answered, failed), (100, 75, 25));
 }
 
+#[test]
+fn warmed_up_is_called_between_warm_up_and_measurement() {
+    for (threads, warm_up_time) in [(1, 100), (2, 100), (1, 0)] {
+        let (started, finished) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
+        let mut warm_up = None;
+        let load = Load::SharedIterations { iterations: 20 };
+        let measurement = benchmark(load)
+            .threads(threads)
+            .vus(2)
+            .warm_up_time(Duration::from_millis(warm_up_time))
+            .measure(
+                |b| {
+                    b.on_warmed_up(|| {
+                        // Blocking is allowed, even on another runtime.
+                        let runtime = tokio::runtime::Runtime::new().unwrap();
+                        runtime.block_on(async { sleep(Duration::from_millis(200)).await });
+                        let started = started.load(Ordering::SeqCst);
+                        assert!(warm_up.replace(started).is_none(), "called twice");
+                        assert_eq!(finished.load(Ordering::SeqCst), started);
+                    })
+                    .iter(|| {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        let finished = finished.clone();
+                        async move {
+                            sleep(Duration::from_millis(5)).await;
+                            finished.fetch_add(1, Ordering::SeqCst);
+                            Ok::<_, Infallible>(())
+                        }
+                    })
+                },
+                None,
+            );
+        let warm_up = warm_up.expect("not called");
+        assert_eq!(warm_up > 0, warm_up_time > 0);
+        assert_eq!(started.load(Ordering::SeqCst), warm_up + 20);
+        let iterations = measurement.metrics.iterations;
+        assert_eq!(iterations.count, 20);
+        // 10 requests of about 5 ms per user, without the 200 ms in between.
+        assert!(iterations.rate > 100.0, "{iterations:?}");
+    }
+}
+
 /// Reconnects, slowly, after every failed request.
 struct Connection {
     connected: bool,
