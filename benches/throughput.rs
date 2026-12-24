@@ -50,7 +50,7 @@ fn start_server() -> SocketAddr {
 }
 
 /// Sends `iterations` requests and returns how long that took, excluding connection setup.
-fn send(gumo: &mut Option<gumo::Criterion>, iterations: u64) -> Duration {
+fn send(gumo: &mut Option<gumo::Benchmark>, iterations: u64) -> Duration {
     let configured = gumo
         .take()
         .expect("gumo is put back after every sample")
@@ -83,7 +83,7 @@ fn single_thread(c: &mut Criterion) {
                 Protocol::Http2 => (1, concurrency),
             };
             let mut gumo = Some(
-                gumo::Criterion::default()
+                gumo::Benchmark::default()
                     .threads(1)
                     .target(target.as_str())
                     .protocol(protocol)
