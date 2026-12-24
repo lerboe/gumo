@@ -7,7 +7,9 @@ edition = "2024"
 members = ["cli", "example"]
 
 [dependencies]
+base64 = "0.22"
 bytes = "1"
+hdrhistogram = { version = "7.6", default-features = false, features = ["serialization"] }
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2"] }

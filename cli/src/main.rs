@@ -11,7 +11,7 @@ use std::time::Duration;
 use clap::Parser;
 use gumo::http::uri::Scheme;
 use gumo::http::{Request, Uri};
-use gumo::{Benchmark, Load, Measurement, Protocol, Sample, SampleOutcome, Stage};
+use gumo::{Benchmark, Load, Measurement, Protocol, Sample, SampleOutcome, Stage, Trend};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Style, Stylize};
@@ -265,8 +265,8 @@ struct Curve {
 
 #[derive(Default)]
 struct Bucket {
-    /// Response latencies in milliseconds.
-    latencies: Vec<f64>,
+    /// Response latencies.
+    latencies: Trend,
     /// Requests sent but neither answered nor failed yet.
     in_flight: u64,
     /// Whether latencies changed since the percentiles were computed.
@@ -316,7 +316,7 @@ impl Curve {
             SampleOutcome::Response { duration, .. } => {
                 self.responses += 1;
                 bucket.in_flight -= 1;
-                bucket.latencies.push(duration.as_secs_f64() * 1000.0);
+                bucket.latencies.record(duration);
                 bucket.dirty = true;
             }
             SampleOutcome::Error(_) => {
@@ -333,9 +333,8 @@ impl Curve {
     /// Recomputes the percentiles of the buckets that got new samples.
     fn update(&mut self) {
         for bucket in self.buckets.iter_mut().filter(|bucket| bucket.dirty) {
-            bucket.latencies.sort_unstable_by(f64::total_cmp);
-            bucket.p50 = percentile(&bucket.latencies, 0.5);
-            bucket.p99 = percentile(&bucket.latencies, 0.99);
+            bucket.p50 = bucket.latencies.med();
+            bucket.p99 = bucket.latencies.percentile(99.0);
             bucket.dirty = false;
         }
     }
@@ -348,17 +347,10 @@ impl Curve {
             .iter()
             .enumerate()
             .take(self.sent_up_to)
-            .filter(|(_, bucket)| bucket.in_flight == 0 && !bucket.latencies.is_empty())
+            .filter(|(_, bucket)| bucket.in_flight == 0 && bucket.latencies.count() > 0)
             .map(|(i, bucket)| ((i as f64 + 0.5) * width, latency(bucket)))
             .collect()
     }
-}
-
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    let rank = p * (sorted.len() - 1) as f64;
-    let low = rank.floor() as usize;
-    let high = rank.ceil() as usize;
-    sorted[low] + (sorted[high] - sorted[low]) * (rank - low as f64)
 }
 
 /// Rounds up to 1, 2 or 5 times a power of ten, for readable axis labels.
@@ -404,7 +396,11 @@ fn print_summary(url: &str, measurement: &Measurement) {
     println!("GET {url}");
     println!(
         "  duration:  min {:.3} ms, med {:.3} ms, p95 {:.3} ms, p99 {:.3} ms, max {:.3} ms",
-        duration.min, duration.med, duration.p95, duration.p99, duration.max
+        duration.min(),
+        duration.med(),
+        duration.percentile(95.0),
+        duration.percentile(99.0),
+        duration.max()
     );
     println!(
         "  http_reqs: {} ({:.1}/s), failed: {:.2}%",

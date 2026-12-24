@@ -15,8 +15,11 @@ pub use http;
 
 mod client;
 mod engine;
+mod trend;
 #[cfg(target_os = "linux")]
 mod uring;
+
+pub use trend::Trend;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Protocol {
@@ -68,20 +71,6 @@ impl Config {
             Protocol::Http2 => self.connections * self.streams,
         }
     }
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct Trend {
-    pub avg: f64,
-    pub min: f64,
-    pub med: f64,
-    pub max: f64,
-    #[serde(rename = "p(90)")]
-    pub p90: f64,
-    #[serde(rename = "p(95)")]
-    pub p95: f64,
-    #[serde(rename = "p(99)")]
-    pub p99: f64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -454,14 +443,13 @@ impl BenchmarkGroup<'_> {
 
 fn measure(record: engine::Record, vus_max: usize) -> Measurement {
     let engine::Record {
-        mut durations,
+        durations,
         status_codes,
         errors,
         data_received,
         dropped,
         elapsed,
     } = record;
-    durations.sort_by(f64::total_cmp);
     let total = elapsed.as_secs_f64();
     let counter = |count: u64| Counter {
         count,
@@ -473,7 +461,7 @@ fn measure(record: engine::Record, vus_max: usize) -> Measurement {
     };
 
     let errored: u64 = errors.values().sum();
-    let count = durations.len() as u64 + errored;
+    let count = durations.count() + errored;
     let failed = errored
         + status_codes
             .iter()
@@ -482,7 +470,7 @@ fn measure(record: engine::Record, vus_max: usize) -> Measurement {
             .sum::<u64>();
     Measurement {
         metrics: Metrics {
-            http_req_duration: trend(&durations),
+            http_req_duration: durations,
             http_reqs: counter(count),
             data_received: counter(data_received),
             http_req_failed: Rate {
@@ -502,28 +490,6 @@ fn measure(record: engine::Record, vus_max: usize) -> Measurement {
     }
 }
 
-fn trend(sorted: &[f64]) -> Trend {
-    let (Some(&min), Some(&max)) = (sorted.first(), sorted.last()) else {
-        return Trend::default();
-    };
-    Trend {
-        avg: sorted.iter().sum::<f64>() / sorted.len() as f64,
-        min,
-        med: percentile(sorted, 0.5),
-        max,
-        p90: percentile(sorted, 0.9),
-        p95: percentile(sorted, 0.95),
-        p99: percentile(sorted, 0.99),
-    }
-}
-
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    let rank = p * (sorted.len() - 1) as f64;
-    let low = rank.floor() as usize;
-    let high = rank.ceil() as usize;
-    sorted[low] + (sorted[high] - sorted[low]) * (rank - low as f64)
-}
-
 fn relative_change(new: &Value, base: &Value) -> Option<Value> {
     if let (Some(new), Some(base)) = (new.as_f64(), base.as_f64()) {
         return Some((new / base - 1.0).into());
@@ -540,9 +506,7 @@ fn relative_change(new: &Value, base: &Value) -> Option<Value> {
 
 fn print_measurement(full_id: &str, measurement: &Measurement, change: Option<&Value>) {
     let Metrics {
-        http_req_duration: Trend {
-            min, med, p95, max, ..
-        },
+        http_req_duration: duration,
         http_reqs: Counter { count, rate },
         http_req_failed,
         dropped_iterations,
@@ -550,8 +514,12 @@ fn print_measurement(full_id: &str, measurement: &Measurement, change: Option<&V
     } = &measurement.metrics;
     println!("{full_id}");
     println!(
-        "{:24}duration: [min {min:.3} ms, med {med:.3} ms, p95 {p95:.3} ms, max {max:.3} ms]",
-        ""
+        "{:24}duration: [min {:.3} ms, med {:.3} ms, p95 {:.3} ms, max {:.3} ms]",
+        "",
+        duration.min(),
+        duration.med(),
+        duration.percentile(95.0),
+        duration.max()
     );
     println!(
         "{:24}http_reqs: {count} ({rate:.1}/s), failed: {:.2}%",

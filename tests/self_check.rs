@@ -73,10 +73,11 @@ fn bench_writes_summary() {
     assert_eq!(metrics.data_received.count, 2 * metrics.http_reqs.count);
     let duration = &metrics.http_req_duration;
     assert!(
-        duration.min <= duration.med
-            && duration.med <= duration.p95
-            && duration.p95 <= duration.max
+        duration.min() <= duration.med()
+            && duration.med() <= duration.percentile(95.0)
+            && duration.percentile(95.0) <= duration.max()
     );
+    assert_eq!(duration.count(), metrics.http_reqs.count);
     let change = format!(
         "{}/target/gumo/self-check-constant/change/summary.json",
         env!("CARGO_MANIFEST_DIR")

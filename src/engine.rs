@@ -11,13 +11,13 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::time::{Instant, sleep_until};
 
 use crate::client::{Client, Outcome, Target};
-use crate::{Config, Load, Protocol, Sample, SampleOutcome, Stage};
+use crate::{Config, Load, Protocol, Sample, SampleOutcome, Stage, Trend};
 
 /// Everything recorded during one measured phase.
 #[derive(Default)]
 pub(crate) struct Record {
-    /// Durations of the requests that got a response, in milliseconds.
-    pub(crate) durations: Vec<f64>,
+    /// Durations of the requests that got a response.
+    pub(crate) durations: Trend,
     pub(crate) status_codes: BTreeMap<u16, u64>,
     pub(crate) errors: BTreeMap<String, u64>,
     pub(crate) data_received: u64,
@@ -30,7 +30,7 @@ impl Record {
     fn add(&mut self, outcome: Outcome) {
         match outcome.result {
             Ok(response) => {
-                self.durations.push(outcome.duration.as_secs_f64() * 1000.0);
+                self.durations.record(outcome.duration);
                 *self.status_codes.entry(response.status).or_default() += 1;
                 self.data_received += response.body_len;
             }
