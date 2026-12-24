@@ -11,4 +11,3 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 gumo = { path = "..", version = "0.1.0" }
-ratatui = "0.30"

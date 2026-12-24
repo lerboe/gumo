@@ -22,3 +22,18 @@ terminal, the measured p50 and p99 latency against the request rate:
 cargo run --release -p cli -- http://localhost:3000/health
 cargo run --release -p cli -- --help   # --max-rate, --duration, --connections, --http2, ...
 ```
+
+## Benchmark arguments
+
+Benchmarks written with the library accept arguments similar to criterion's, after `--`. They take
+precedence over what is configured in code:
+
+```sh
+cargo bench --bench echo -- --help
+cargo bench --bench echo -- 'post/(0|1024)$'        # only matching benchmarks; --exact, --list
+cargo bench --bench echo -- --save-baseline main    # later: --baseline main
+cargo bench --bench echo -- ramp --plot             # plot latency against the request rate, live
+```
+
+`--plot` applies to loads that vary the request rate, `Load::Ramping` and `Load::CustomEnvelope`. It
+requires the cargo feature `plot`, which is enabled by default.

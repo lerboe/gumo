@@ -6,14 +6,22 @@ edition = "2024"
 [workspace]
 members = ["cli", "example"]
 
+[features]
+default = ["plot"]
+# `--plot`, which draws the latency curve in the terminal.
+plot = ["dep:ratatui"]
+
 [dependencies]
 base64 = "0.22"
 bytes = "1"
+clap = { version = "4", features = ["derive"] }
 hdrhistogram = { version = "7.6", default-features = false, features = ["serialization"] }
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+ratatui = { version = "0.30", optional = true }
+regex = "1"
 rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -51,6 +51,23 @@ impl Trend {
             .expect("gumo: the histogram resizes to fit any duration");
     }
 
+    /// Adds everything recorded in `other`.
+    #[cfg(feature = "plot")]
+    pub(crate) fn merge(&mut self, other: &Trend) {
+        if other.count() == 0 {
+            return;
+        }
+        self.min = match self.count() {
+            0 => other.min,
+            _ => self.min.min(other.min),
+        };
+        self.max = self.max.max(other.max);
+        self.sum += other.sum;
+        self.histogram
+            .add(&other.histogram)
+            .expect("gumo: the histogram resizes to fit any duration");
+    }
+
     /// Number of recorded durations.
     pub fn count(&self) -> u64 {
         self.histogram.len()
