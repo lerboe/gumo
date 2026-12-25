@@ -310,13 +310,7 @@ struct Series<'a> {
     points: &'a [(f64, f64)],
 }
 
-fn render_latencies(
-    title: &str,
-    series: &[Series],
-    x_axis: AxisOptions,
-    frame: &mut Frame,
-    area: Rect,
-) {
+fn render_latencies(series: &[Series], x_axis: AxisOptions, frame: &mut Frame, area: Rect) {
     let latencies = series.iter().flat_map(|series| series.points);
     let max_latency = nice_ceil(latencies.map(|&(_, y)| y).fold(0.0, f64::max) * 1.1);
     let datasets = series
@@ -333,22 +327,16 @@ fn render_latencies(
             }
         })
         .collect();
-    let y_labels = (0..=4).map(|i| format_latency(max_latency * f64::from(i) / 4.0));
+    let y_labels = (0..=4).map(|i| (max_latency * f64::from(i) / 4.0).to_string());
     let chart = Chart::new(datasets)
-        .block(Block::bordered().title(format!(" {title} ").bold()))
-        .x_axis(
-            Axis::default()
-                .title(x_axis.title)
-                .bounds(x_axis.bounds)
-                .labels(x_axis.labels),
+        .block(
+            Block::bordered()
+                .title(" latency [ms] ")
+                .title_bottom(Line::from(format!(" {} ", x_axis.title)).right_aligned()),
         )
-        .y_axis(
-            Axis::default()
-                .title("latency")
-                .bounds([0.0, max_latency])
-                .labels(y_labels),
-        )
-        .legend_position(Some(LegendPosition::TopLeft))
+        .x_axis(Axis::default().bounds(x_axis.bounds).labels(x_axis.labels))
+        .y_axis(Axis::default().bounds([0.0, max_latency]).labels(y_labels))
+        .legend_position(Some(LegendPosition::TopRight))
         .hidden_legend_constraints((Constraint::Min(0), Constraint::Min(0)));
     frame.render_widget(chart, area);
 }
@@ -364,12 +352,4 @@ fn nice_ceil(value: f64) -> f64 {
         .map(|step| step * magnitude)
         .find(|&nice| nice >= value)
         .unwrap_or(10.0 * magnitude)
-}
-
-fn format_latency(ms: f64) -> String {
-    if ms >= 1000.0 {
-        format!("{} s", ms / 1000.0)
-    } else {
-        format!("{ms} ms")
-    }
 }

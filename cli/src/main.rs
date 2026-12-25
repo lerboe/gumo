@@ -1,4 +1,4 @@
-//! `gumo URL`: ramps the request rate against a URL and plots latency against the request rate,
+//! `gumo URL`: ramps the request rate against a URL and plots latency against the offered load,
 //! live in the terminal.
 
 use std::panic;
@@ -13,7 +13,7 @@ use gumo::{Benchmark, Load, Measurement, Stage};
 use http::uri::Scheme;
 use http::{Request, Uri};
 
-/// Ramps the request rate against a URL and plots latency against the request rate, live.
+/// Ramps the request rate against a URL and plots latency against the offered load, live.
 #[derive(Parser)]
 #[command(name = "gumo", version)]
 struct Args {

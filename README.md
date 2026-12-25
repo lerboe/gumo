@@ -47,7 +47,7 @@ See [example/benches/echo.rs](example/benches/echo.rs) for a complete benchmark.
 ## Command-line tool
 
 `gumo URL` benchmarks a web server. It ramps the request rate from 0 to 10,000 requests per second and plots, live in the
-terminal, the measured p50 and p99 latency against the request rate:
+terminal, the measured p50 and p99 latency against the offered load:
 
 ```sh
 cargo run --release -p cli -- http://localhost:3000/health
@@ -66,7 +66,7 @@ cargo bench --bench echo -- --save-baseline main    # later: --baseline main
 cargo bench --bench echo -- --plot=hdr-histogram    # or latency-throughput; --no-plot
 ```
 
-In a terminal, every benchmark plots its results live: latency against the request rate for loads that
+In a terminal, every benchmark plots its results live: latency against the offered load for loads that
 vary the rate, `Load::Ramping` and `Load::CustomEnvelope`, and the latency by percentile for all others.
 `--plot` forces one of them, `--no-plot` turns plotting off. This requires the cargo feature `plot`,
 which is enabled by default.

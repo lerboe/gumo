@@ -52,7 +52,7 @@ impl Visual for Distribution {
     fn render(&self, frame: &mut Frame, area: Rect) {
         let nines = self.nines();
         let x_axis = AxisOptions {
-            title: "percentile",
+            title: "percentile [%]",
             bounds: [0.0, nines.into()],
             labels: (0..=nines).map(format_percentile).collect(),
         };
@@ -61,7 +61,7 @@ impl Visual for Distribution {
             color: Color::Cyan,
             points: &self.points,
         }];
-        render_latencies("latency by percentile", &series, x_axis, frame, area);
+        render_latencies(&series, x_axis, frame, area);
     }
 }
 
@@ -72,7 +72,7 @@ fn percentile(nines: f64) -> f64 {
 
 fn format_percentile(nines: u32) -> String {
     let decimals = nines.saturating_sub(2) as usize;
-    format!("{:.decimals$}%", percentile(nines.into()))
+    format!("{:.decimals$}", percentile(nines.into()))
 }
 
 #[cfg(test)]
@@ -112,6 +112,6 @@ mod tests {
             assert_eq!(distribution(count).nines(), nines, "{count}");
         }
         let labels: Vec<_> = (0..=4).map(format_percentile).collect();
-        assert_eq!(labels, ["0%", "90%", "99%", "99.9%", "99.99%"]);
+        assert_eq!(labels, ["0", "90", "99", "99.9", "99.99"]);
     }
 }

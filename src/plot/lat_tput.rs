@@ -1,4 +1,4 @@
-//! The latency throughput curve: latency against the request rate.
+//! The latency throughput curve: latency against the offered load, i.e. the request rate.
 
 use std::time::Duration;
 
@@ -229,7 +229,10 @@ impl Visual for Curve {
     }
 
     fn status(&self) -> Option<String> {
-        Some(format!("rate {:.0}/s", self.rate_at(self.elapsed)))
+        Some(format!(
+            "offered load {:.0} req/s",
+            self.rate_at(self.elapsed)
+        ))
     }
 
     fn render(&self, frame: &mut Frame, area: Rect) {
@@ -237,7 +240,7 @@ impl Visual for Curve {
         let p99 = self.points(|bucket| bucket.p99);
         let (min, max) = (self.min_rate, self.max_rate);
         let x_axis = AxisOptions {
-            title: "request rate [req/s]",
+            title: "offered load [req/s]",
             bounds: [min, max],
             labels: (0..=4)
                 .map(|i| format_rate(min + (max - min) * f64::from(i) / 4.0))
@@ -250,7 +253,7 @@ impl Visual for Curve {
                 points,
             },
         );
-        render_latencies("latency vs. request rate", &series, x_axis, frame, area);
+        render_latencies(&series, x_axis, frame, area);
     }
 }
 
@@ -264,6 +267,9 @@ fn format_rate(rate: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
     use super::*;
 
     const RAMPING: Load = Load::Ramping {
@@ -343,6 +349,30 @@ mod tests {
                 "{rate} {latency}"
             );
         }
+    }
+
+    #[test]
+    fn labels_are_in_the_border() {
+        let mut curve = Curve::new(&RAMPING, None).unwrap();
+        for second in 1..=20u32 {
+            send(
+                &mut curve,
+                f64::from(second),
+                Duration::from_millis(second.into()),
+            );
+        }
+        curve.finish();
+        curve.update();
+        let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+        terminal
+            .draw(|frame| curve.render(frame, frame.area()))
+            .unwrap();
+        let screen = terminal.backend().to_string();
+        let lines: Vec<_> = screen.lines().map(|line| line.trim_matches('"')).collect();
+        assert!(lines[0].starts_with("┌ latency [ms] ─"), "{screen}");
+        assert!(lines[15].ends_with("─ offered load [req/s] ┘"), "{screen}");
+        assert!(lines[2].ends_with("│p50││"), "{screen}");
+        assert!(lines[3].ends_with("│p99││"), "{screen}");
     }
 
     #[test]

@@ -79,7 +79,7 @@ impl Load {
 /// What to plot during a benchmark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Visualization {
-    /// The p50 and p99 latency against the request rate.
+    /// The p50 and p99 latency against the offered load, i.e. the request rate.
     LatencyThroughput,
     /// The distribution of all latencies: latency against the percentile.
     HdrHistogram,
