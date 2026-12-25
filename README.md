@@ -30,13 +30,14 @@ fn health(b: &mut Benchmark) {
     });
 }
 
-gumo_group!(name = benches; config = Benchmark::default().vus(16).load(Load::ramping()); targets = health);
+gumo_group!(name = benches; vus = 16; load = Load::ramping(); targets = health);
 gumo_main!(benches);
 ```
 
 `iter` takes a function that returns the future of one request. Requests that need a state of their
 own, such as a connection per virtual user, are sent by an implementation of `User`, passed to
-`iter_with_users`. gumo waits for every request to finish, so set a timeout in your client.
+`iter_with_users`. Code that blocks, such as a library that handles one request at a time, goes
+through `iter_blocking`. gumo waits for every request to finish, so set a timeout in your client.
 
 To tell the benchmarked system when the warm-up is over, e.g. to reset its statistics, pass a function
 to `on_warmed_up`: `b.on_warmed_up(|| server.reset()).iter(...)`.

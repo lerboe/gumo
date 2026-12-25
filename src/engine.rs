@@ -1,7 +1,9 @@
 //! Load generation: drives virtual users according to the configured load.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::hint::{black_box, spin_loop};
 use std::sync::mpsc as std_mpsc;
+use std::thread;
 use std::time::Duration;
 
 use tokio::runtime::Runtime;
@@ -20,15 +22,20 @@ const RATE_WINDOW: Duration = Duration::from_secs(1);
 /// Upper bound on the duration of [`Load::Ramping`], which normally stops long before.
 const MAX_RAMPING: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
+/// How long before an arrival [`wait_until`] stops to sleep, which may take longer than asked for.
+const SPIN: Duration = Duration::from_millis(1);
+
 /// Everything recorded during one measured phase.
 #[derive(Default)]
 pub(crate) struct Record {
     /// Durations of the requests that got a response.
     pub(crate) durations: Trend,
     pub(crate) errors: BTreeMap<String, u64>,
-    /// Arrivals that found no idle virtual user.
+    /// Arrivals that found every virtual user busy and the queue full.
     pub(crate) dropped: u64,
     pub(crate) elapsed: Duration,
+    /// How many requests could be sent at once.
+    pub(crate) vus: usize,
 }
 
 impl Record {
@@ -174,7 +181,113 @@ pub(crate) fn run<U: User>(
     warmed_up();
     engine.observer = observer;
     let (phase, duration) = measured_phase(&config.load);
-    runtime.block_on(engine.phase(phase, duration))
+    let record = runtime.block_on(engine.phase(phase, duration));
+    Record {
+        vus: config.vus,
+        ..record
+    }
+}
+
+/// Like [`run`], but calls `routine` on this thread for every request, one at a time. It returns
+/// once the request is answered.
+///
+/// No request can leave the queue while `routine` runs. The arrivals during that time are
+/// therefore only queued or dropped afterwards, with the time at which they were scheduled.
+pub(crate) fn run_blocking<T>(
+    config: &Config,
+    mut routine: impl FnMut() -> T,
+    warmed_up: impl FnOnce(),
+    observer: Option<std_mpsc::Sender<Sample>>,
+) -> Record {
+    let start = Instant::now();
+    while start.elapsed() < config.warm_up_time {
+        black_box(routine());
+    }
+    warmed_up();
+
+    let mut record = Record {
+        vus: 1,
+        ..Record::default()
+    };
+    let (phase, duration) = measured_phase(&config.load);
+    let start = Instant::now();
+    let observe = |at: Instant, outcome| {
+        if let Some(observer) = &observer {
+            let offset = at.saturating_duration_since(start);
+            // Fails if nobody is listening anymore.
+            let _ = observer.send(Sample { offset, outcome });
+        }
+    };
+    let mut send = |arrived: Instant, record: &mut Record| {
+        black_box(routine());
+        let duration = arrived.elapsed();
+        record.durations.record(duration);
+        observe(arrived, SampleOutcome::Response { duration });
+    };
+    match phase {
+        Phase::Closed => {
+            while start.elapsed() < duration {
+                let now = Instant::now();
+                observe(now, SampleOutcome::Sent);
+                send(now, &mut record);
+            }
+        }
+        Phase::Iterations(iterations) => {
+            for _ in 0..iterations {
+                let now = Instant::now();
+                observe(now, SampleOutcome::Sent);
+                send(now, &mut record);
+            }
+        }
+        Phase::Open { ramps, mut monitor } => {
+            let mut arrivals = arrivals(ramps).map(|offset| start + offset).peekable();
+            let mut queue = VecDeque::new();
+            loop {
+                let now = Instant::now();
+                if let Some(monitor) = &mut monitor
+                    && monitor.saturated(now - start, record.durations.count())
+                {
+                    break;
+                }
+                while let Some(arrived) = arrivals.next_if(|arrival| *arrival <= now) {
+                    if queue.len() < config.queue {
+                        queue.push_back(arrived);
+                        observe(arrived, SampleOutcome::Sent);
+                    } else {
+                        record.dropped += 1;
+                        observe(arrived, SampleOutcome::Dropped);
+                    }
+                }
+                if let Some(arrived) = queue.pop_front() {
+                    send(arrived, &mut record);
+                } else if let Some(arrival) = arrivals.next() {
+                    wait_until(arrival);
+                    observe(arrival, SampleOutcome::Sent);
+                    send(arrival, &mut record);
+                } else {
+                    wait_until(start + duration);
+                    break;
+                }
+            }
+            // Requests that arrived before the end still count.
+            for arrived in queue {
+                send(arrived, &mut record);
+            }
+        }
+    }
+    record.elapsed = start.elapsed();
+    record
+}
+
+/// Blocks this thread until `deadline`, to within less than a microsecond.
+fn wait_until(deadline: Instant) {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left > SPIN {
+        thread::sleep(left - SPIN);
+    }
+    while Instant::now() < deadline {
+        spin_loop();
+    }
 }
 
 /// The phase that generates `load`, and how long it takes.
@@ -242,8 +355,12 @@ struct Engine<U: User, F> {
     /// One request channel per virtual user.
     vus: Vec<mpsc::Sender<U::Request>>,
     idle: VecDeque<usize>,
-    /// When each virtual user was handed its current request.
-    sent: Vec<Instant>,
+    /// Arrivals that wait for an idle virtual user; empty unless all of them are busy.
+    queue: VecDeque<Instant>,
+    /// How many arrivals may wait in the queue.
+    queue_size: usize,
+    /// When the current request of each virtual user arrived, and how long it was queued.
+    arrived: Vec<(Instant, Duration)>,
     done: mpsc::UnboundedReceiver<Done>,
     observer: Option<std_mpsc::Sender<Sample>>,
     /// Start of the current phase; samples are reported relative to it.
@@ -269,7 +386,9 @@ impl<U: User, F: FnMut() -> U::Request> Engine<U, F> {
         let mut engine = Engine {
             routine,
             idle: VecDeque::with_capacity(vus.len()),
-            sent: vec![Instant::now(); vus.len()],
+            queue: VecDeque::new(),
+            queue_size: config.queue,
+            arrived: vec![(Instant::now(), Duration::ZERO); vus.len()],
             vus,
             done,
             observer: None,
@@ -299,7 +418,9 @@ impl<U: User, F: FnMut() -> U::Request> Engine<U, F> {
 
     fn handle(&mut self, done: Done, record: &mut Record) {
         assert!(!done.panicked, "gumo: a request panicked");
-        if let Some(outcome) = done.outcome {
+        if let Some(mut outcome) = done.outcome {
+            let (arrived, queued) = self.arrived[done.vu];
+            outcome.duration += queued;
             if self.observer.is_some() {
                 let outcome = match &outcome.result {
                     Ok(()) => SampleOutcome::Response {
@@ -307,11 +428,14 @@ impl<U: User, F: FnMut() -> U::Request> Engine<U, F> {
                     },
                     Err(error) => SampleOutcome::Error(error.clone()),
                 };
-                self.observe(self.sent[done.vu], outcome);
+                self.observe(arrived, outcome);
             }
             record.add(outcome);
         }
         self.idle.push_back(done.vu);
+        if let Some(arrived) = self.queue.pop_front() {
+            self.dispatch(arrived);
+        }
     }
 
     fn observe(&mut self, at: Instant, outcome: SampleOutcome) {
@@ -328,17 +452,30 @@ impl<U: User, F: FnMut() -> U::Request> Engine<U, F> {
         }
     }
 
-    /// Hands the next request to an idle virtual user, if there is one.
-    fn dispatch(&mut self) -> bool {
+    /// Hands a new request to an idle virtual user, or queues it if there is none. Returns whether
+    /// there was room for it, given that at most `queue_size` requests may wait.
+    fn arrive(&mut self, queue_size: usize) -> bool {
+        let now = Instant::now();
+        if !self.dispatch(now) {
+            if self.queue.len() >= queue_size {
+                return false;
+            }
+            self.queue.push_back(now);
+        }
+        self.observe(now, SampleOutcome::Sent);
+        true
+    }
+
+    /// Hands the request that arrived at `arrived` to an idle virtual user, if there is one.
+    fn dispatch(&mut self, arrived: Instant) -> bool {
         let Some(vu) = self.idle.pop_front() else {
             return false;
         };
+        self.arrived[vu] = (arrived, arrived.elapsed());
         let request = (self.routine)();
-        self.sent[vu] = Instant::now();
         self.vus[vu]
             .try_send(request)
             .expect("gumo: an idle virtual user is not ready");
-        self.observe(self.sent[vu], SampleOutcome::Sent);
         true
     }
 
@@ -352,7 +489,7 @@ impl<U: User, F: FnMut() -> U::Request> Engine<U, F> {
                 if Instant::now() >= deadline {
                     break;
                 }
-                while self.dispatch() {}
+                while self.arrive(0) {}
                 tokio::select! {
                     done = self.recv() => self.handle(done, &mut record),
                     _ = sleep_until(deadline) => break,
@@ -361,7 +498,7 @@ impl<U: User, F: FnMut() -> U::Request> Engine<U, F> {
             Phase::Iterations(iterations) => {
                 let mut sent = 0;
                 while sent < iterations {
-                    while sent < iterations && self.dispatch() {
+                    while sent < iterations && self.arrive(0) {
                         sent += 1;
                     }
                     let done = self.recv().await;
@@ -388,7 +525,7 @@ impl<U: User, F: FnMut() -> U::Request> Engine<U, F> {
                         deadline = Instant::now();
                         break;
                     }
-                    if !self.dispatch() {
+                    if !self.arrive(self.queue_size) {
                         record.dropped += 1;
                         self.observe(start + offset, SampleOutcome::Dropped);
                     }
@@ -403,7 +540,7 @@ impl<U: User, F: FnMut() -> U::Request> Engine<U, F> {
                 }
             }
         }
-        // Requests started before the deadline still count.
+        // Requests that arrived before the deadline still count, also the queued ones.
         while self.idle.len() < self.vus.len() {
             let done = self.recv().await;
             self.handle(done, &mut record);

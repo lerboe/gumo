@@ -89,6 +89,8 @@ pub enum Visualization {
 struct Config {
     /// Number of virtual users, which bounds the number of concurrent requests.
     vus: usize,
+    /// Number of arrivals that may wait for an idle virtual user.
+    queue: usize,
     warm_up_time: Duration,
     load: Load,
 }
@@ -109,13 +111,14 @@ pub struct Rate {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Metrics {
-    /// How long requests that succeeded took.
+    /// How long requests that succeeded took, including their time in the queue.
     pub iteration_duration: Trend,
     /// Requests that were sent, whether they succeeded or not.
     pub iterations: Counter,
     /// Share of requests that failed; `passes` counts those that did.
     pub iterations_failed: Rate,
-    /// Scheduled requests that were not sent because every virtual user was busy.
+    /// Scheduled requests that were not sent because every virtual user was busy and the queue
+    /// full.
     pub dropped_iterations: Counter,
     pub vus_max: usize,
 }
@@ -133,7 +136,7 @@ pub struct Measurement {
 /// [`SampleOutcome::Dropped`]. Events arrive in the order they happened.
 #[derive(Clone, Debug)]
 pub struct Sample {
-    /// When the request was sent (or, if dropped, scheduled), relative to the start of the
+    /// When the request arrived (or, if dropped, was scheduled), relative to the start of the
     /// measured phase.
     pub offset: Duration,
     pub outcome: SampleOutcome,
@@ -141,13 +144,13 @@ pub struct Sample {
 
 #[derive(Clone, Debug)]
 pub enum SampleOutcome {
-    /// The request was sent; its response or error follows.
+    /// The request was sent or queued; its response or error follows.
     Sent,
     Response {
         duration: Duration,
     },
     Error(String),
-    /// The request was not sent because every virtual user was busy.
+    /// The request was not sent because every virtual user was busy and the queue full.
     Dropped,
 }
 
@@ -173,6 +176,16 @@ impl<'a> Bencher<'a> {
         R: Future<Output = Result<T, E>> + Send + 'static,
     {
         self.on_warmed_up(|| ()).iter(routine);
+    }
+
+    /// Like [`Bencher::iter`], but for code that blocks: `routine` is called on this thread, once
+    /// for every request, and returns when the request is answered. It may borrow and change local
+    /// state.
+    ///
+    /// Requests are handled one at a time, whatever [`Benchmark::vus`] is. The others wait in the
+    /// queue, see [`Benchmark::queue`].
+    pub fn iter_blocking<T>(&mut self, routine: impl FnMut() -> T) {
+        self.on_warmed_up(|| ()).iter_blocking(routine);
     }
 
     /// Like [`Bencher::iter`], but requests are sent by virtual users with a state of their own,
@@ -208,16 +221,28 @@ impl<'a> Bencher<'a> {
         }
     }
 
+    /// Keeps what `run` recorded, and plots the samples it sends if there is a plot to draw.
+    fn record(&mut self, run: impl FnOnce(Option<mpsc::Sender<Sample>>) -> engine::Record) {
+        #[cfg(feature = "plot")]
+        if let Some((view, screen)) = self.plot.take() {
+            let (plot, samples) = plot::Plot::start(view, screen);
+            self.record = Some(run(Some(samples)));
+            plot.finish();
+            return;
+        }
+        self.record = Some(run(self.observer.take()));
+    }
+
     fn into_measurement(self) -> Measurement {
         let record = self
             .record
             .expect("gumo: the benchmark did not call Bencher::iter");
-        measure(record, self.config.vus)
+        measure(record)
     }
 }
 
 /// A [`Bencher`] that calls a function once the warm-up is done, see [`Bencher::on_warmed_up`].
-#[must_use = "the benchmark only runs when calling `iter` or `iter_with_users`"]
+#[must_use = "the benchmark only runs when calling `iter`, `iter_blocking` or `iter_with_users`"]
 pub struct WarmedUpBencher<'b, 'a, W> {
     bencher: &'b mut Bencher<'a>,
     warmed_up: W,
@@ -234,6 +259,13 @@ impl<W: FnOnce()> WarmedUpBencher<'_, '_, W> {
         self.iter_with_users(|_| user::Stateless::new(), routine);
     }
 
+    /// See [`Bencher::iter_blocking`].
+    pub fn iter_blocking<T>(self, routine: impl FnMut() -> T) {
+        let WarmedUpBencher { bencher, warmed_up } = self;
+        let config = bencher.config;
+        bencher.record(|observer| engine::run_blocking(config, routine, warmed_up, observer));
+    }
+
     /// See [`Bencher::iter_with_users`].
     pub fn iter_with_users<U: User>(
         self,
@@ -242,17 +274,8 @@ impl<W: FnOnce()> WarmedUpBencher<'_, '_, W> {
     ) {
         let WarmedUpBencher { bencher, warmed_up } = self;
         let (runtime, config) = (bencher.runtime, bencher.config);
-        #[cfg(feature = "plot")]
-        if let Some((view, screen)) = bencher.plot.take() {
-            let (plot, samples) = plot::Plot::start(view, screen);
-            let record = engine::run(runtime, config, users, routine, warmed_up, Some(samples));
-            bencher.record = Some(record);
-            plot.finish();
-            return;
-        }
-        let observer = bencher.observer.take();
-        let record = engine::run(runtime, config, users, routine, warmed_up, observer);
-        bencher.record = Some(record);
+        bencher
+            .record(|observer| engine::run(runtime, config, users, routine, warmed_up, observer));
     }
 }
 
@@ -308,6 +331,7 @@ impl Default for Benchmark {
         Benchmark {
             config: Config {
                 vus: 50,
+                queue: 1_000,
                 warm_up_time: Duration::from_secs(3),
                 load: Load::ConstantVus {
                     duration: Duration::from_secs(10),
@@ -360,6 +384,14 @@ impl Benchmark {
     /// Number of virtual users, which bounds the number of concurrent requests; 50 by default.
     pub fn vus(mut self, vus: usize) -> Self {
         self.config.vus = vus;
+        self
+    }
+
+    /// Number of scheduled requests that may wait while every virtual user is busy; 1,000 by
+    /// default. Their latency includes the wait. Requests that find the queue full are dropped.
+    /// Loads without a schedule, such as [`Load::ConstantVus`], never queue.
+    pub fn queue(mut self, queue: usize) -> Self {
+        self.config.queue = queue;
         self
     }
 
@@ -576,6 +608,11 @@ impl BenchmarkGroup<'_> {
         self
     }
 
+    pub fn queue(&mut self, queue: usize) -> &mut Self {
+        self.config.queue = queue;
+        self
+    }
+
     pub fn warm_up_time(&mut self, warm_up_time: Duration) -> &mut Self {
         self.config.warm_up_time = warm_up_time;
         self
@@ -613,12 +650,13 @@ impl BenchmarkGroup<'_> {
     pub fn finish(self) {}
 }
 
-fn measure(record: engine::Record, vus_max: usize) -> Measurement {
+fn measure(record: engine::Record) -> Measurement {
     let engine::Record {
         durations,
         errors,
         dropped,
         elapsed,
+        vus: vus_max,
     } = record;
     let total = elapsed.as_secs_f64();
     let counter = |count: u64| Counter {
@@ -749,14 +787,20 @@ fn cargo_target_directory() -> PathBuf {
 
 #[macro_export]
 macro_rules! gumo_group {
-    (name = $name:ident; config = $config:expr; targets = $($target:path),+ $(,)?) => {
+    (@run $benchmark:expr; targets = $($target:path),+ $(,)?) => {
+        let mut benchmark: $crate::Benchmark = $benchmark.configure_from_args();
+        $( $target(&mut benchmark); )+
+    };
+    (@run $benchmark:expr; $option:ident = $value:expr; $($rest:tt)+) => {
+        $crate::gumo_group!(@run $benchmark.$option($value); $($rest)+);
+    };
+    (name = $name:ident; $($rest:tt)+) => {
         pub fn $name() {
-            let mut benchmark: $crate::Benchmark = $config.configure_from_args();
-            $( $target(&mut benchmark); )+
+            $crate::gumo_group!(@run $crate::Benchmark::default(); $($rest)+);
         }
     };
     ($name:ident, $($target:path),+ $(,)?) => {
-        $crate::gumo_group!(name = $name; config = $crate::Benchmark::default(); targets = $($target),+);
+        $crate::gumo_group!(name = $name; targets = $($target),+);
     };
 }
 

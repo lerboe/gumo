@@ -110,18 +110,13 @@ fn arrival_rate(b: &mut Benchmark) {
     group.finish();
 }
 
-fn config() -> Benchmark {
-    Benchmark::default()
-        .vus(16)
-        .warm_up_time(Duration::from_secs(1))
-        .load(Load::ConstantVus {
-            duration: Duration::from_secs(5),
-        })
-}
-
 gumo_group! {
     name = benches;
-    config = config();
+    vus = 16;
+    warm_up_time = Duration::from_secs(1);
+    load = Load::ConstantVus {
+        duration: Duration::from_secs(5),
+    };
     targets = echo_body_size, protocols, arrival_rate
 }
 gumo_main!(benches);

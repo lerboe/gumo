@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -212,13 +213,14 @@ fn panicking_requests_abort() {
 }
 
 #[test]
-fn busy_virtual_users_drop_arrivals() {
+fn a_full_queue_drops_arrivals() {
     let load = Load::ConstantArrivalRate {
         rate: 100,
         duration: Duration::from_secs(1),
     };
     let metrics = benchmark(load)
         .vus(1)
+        .queue(0)
         .measure(|b| b.iter(slow), None)
         .metrics;
     let sent = metrics.iterations.count;
@@ -228,11 +230,31 @@ fn busy_virtual_users_drop_arrivals() {
 }
 
 #[test]
+fn queued_arrivals_are_sent_and_their_wait_is_measured() {
+    let load = Load::ConstantArrivalRate {
+        rate: 100,
+        duration: Duration::from_millis(100),
+    };
+    // 10 requests arrive within 100 ms, and the only virtual user takes 100 ms for each.
+    for (queue, sent, max) in [(1_000, 10, 850.0), (3, 4, 300.0)] {
+        let metrics = benchmark(load.clone())
+            .vus(1)
+            .queue(queue)
+            .measure(|b| b.iter(slow), None)
+            .metrics;
+        assert_eq!(metrics.iterations.count, sent, "{metrics:?}");
+        assert_eq!(metrics.dropped_iterations.count, 10 - sent, "{metrics:?}");
+        assert!(metrics.iteration_duration.max() >= max, "{metrics:?}");
+    }
+}
+
+#[test]
 fn ramping_stops_once_the_target_falls_behind() {
     // One virtual user gets at most 10 responses per second. The generated rate averages 350 in
     // the fourth second, the first one more than 3 * 100 above that, so the sixth is the last.
     let metrics = benchmark(Load::ramping())
         .vus(1)
+        .queue(0)
         .measure(|b| b.iter(slow), None)
         .metrics;
     let arrived = metrics.iterations.count + metrics.dropped_iterations.count;
@@ -257,4 +279,96 @@ fn shared_iterations_send_exactly_that_many_on_one_thread() {
         .metrics;
     assert_eq!(metrics.iterations.count, 1_000, "{metrics:?}");
     assert_eq!(calls, 1_000);
+}
+
+#[test]
+fn blocking_requests_wait_in_the_queue() {
+    let load = Load::ConstantArrivalRate {
+        rate: 100,
+        duration: Duration::from_millis(100),
+    };
+    // 10 requests arrive within 100 ms, and each takes 100 ms.
+    for (queue, sent, max) in [(1_000, 10, 850.0), (3, 4, 300.0), (0, 1, 100.0)] {
+        let mut calls = 0;
+        let metrics = benchmark(load.clone())
+            .queue(queue)
+            .measure(
+                |b| {
+                    b.iter_blocking(|| {
+                        calls += 1;
+                        std::thread::sleep(Duration::from_millis(100));
+                    })
+                },
+                None,
+            )
+            .metrics;
+        assert_eq!(calls, sent, "{metrics:?}");
+        assert_eq!(metrics.iterations.count, sent, "{metrics:?}");
+        assert_eq!(metrics.dropped_iterations.count, 10 - sent, "{metrics:?}");
+        assert!(metrics.iteration_duration.max() >= max, "{metrics:?}");
+        assert_eq!(metrics.vus_max, 1);
+    }
+}
+
+#[test]
+fn blocking_requests_follow_the_schedule() {
+    let (observer, samples) = mpsc::channel();
+    let load = Load::ConstantArrivalRate {
+        rate: 1_000,
+        duration: Duration::from_millis(500),
+    };
+    let metrics = benchmark(load)
+        .measure(|b| b.iter_blocking(|| ()), Some(observer))
+        .metrics;
+    assert_eq!(metrics.iterations.count, 500, "{metrics:?}");
+    assert!(metrics.iterations.rate <= 1_000.0, "{metrics:?}");
+    assert!(metrics.iteration_duration.med() < 0.5, "{metrics:?}");
+    let sent: Vec<_> = samples
+        .into_iter()
+        .filter(|sample| matches!(sample.outcome, SampleOutcome::Sent))
+        .map(|sample| sample.offset)
+        .collect();
+    assert_eq!(sent.len(), 500);
+    assert_eq!(sent[1] - sent[0], Duration::from_millis(1));
+}
+
+#[test]
+fn blocking_requests_run_back_to_back_without_a_schedule() {
+    let (calls, warm_up) = (Cell::new(0), Cell::new(0));
+    let metrics = benchmark(Load::SharedIterations { iterations: 100 })
+        .warm_up_time(Duration::from_millis(20))
+        .measure(
+            |b| {
+                b.on_warmed_up(|| warm_up.set(calls.get()))
+                    .iter_blocking(|| calls.set(calls.get() + 1))
+            },
+            None,
+        )
+        .metrics;
+    assert!(warm_up.get() > 0);
+    assert_eq!(calls.get(), warm_up.get() + 100);
+    assert_eq!(metrics.iterations.count, 100, "{metrics:?}");
+
+    let load = Load::ConstantVus {
+        duration: Duration::from_millis(100),
+    };
+    let sleep = || std::thread::sleep(Duration::from_millis(10));
+    let metrics = benchmark(load)
+        .measure(|b| b.iter_blocking(sleep), None)
+        .metrics;
+    assert!((3..=10).contains(&metrics.iterations.count), "{metrics:?}");
+}
+
+#[test]
+fn ramping_stops_once_blocking_code_falls_behind() {
+    // As in `ramping_stops_once_the_target_falls_behind`.
+    let metrics = benchmark(Load::ramping())
+        .queue(0)
+        .measure(
+            |b| b.iter_blocking(|| std::thread::sleep(Duration::from_millis(100))),
+            None,
+        )
+        .metrics;
+    let arrived = metrics.iterations.count + metrics.dropped_iterations.count;
+    assert!((1750..=2000).contains(&arrived), "{metrics:?}");
 }
